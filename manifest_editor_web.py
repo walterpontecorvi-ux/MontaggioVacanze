@@ -1,0 +1,2021 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Manifest Studio - Web App locale per MontaggioVacanze.
+
+- gestione progetti (.json), nuovo progetto, ri-analisi, browser cartelle sul server
+- griglia visuale con filtri, inclusione/esclusione, modifica inline di localita' e durata
+- lightbox con editor foto non distruttivo stile Shotwell (anteprima server-side con gli stessi
+  parametri letti da montaggio_vacanze.py)
+- runner di analisi / anteprima 720p / render 1080p con log in streaming e player HTML5 (HTTP Range)
+
+Solo standard library (http.server.ThreadingHTTPServer) + Pillow/pillow-heif/cv2/numpy/imageio-ffmpeg.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import mimetypes
+import os
+import platform
+import re
+import shutil
+import signal
+import string
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+from collections import OrderedDict
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import numpy as np  # noqa: E402
+from PIL import Image  # noqa: E402
+
+import montaggio_vacanze as mv  # noqa: E402
+
+APP_TITLE = "MontaggioVacanze & Manifest Studio"
+MV_SCRIPT = SCRIPT_DIR / "montaggio_vacanze.py"
+THUMB_DIR = mv.CACHE_ROOT / "web_thumbs_v3"
+DEFAULT_PORT = 8090
+
+
+# =============================================================================
+#  Utility
+# =============================================================================
+_MAP_GEO: Dict[str, Any] = {}
+_MAP_LOCK = threading.Lock()
+
+
+def map_point(name: str, lat: Any, lon: Any) -> Optional[Dict[str, Any]]:
+    """Punto di una mappa {name, lat, lon} dai parametri della richiesta (None se le coordinate non sono valide)."""
+    try:
+        la, lo = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return None
+    if not (-90 <= la <= 90 and -180 <= lo <= 180):
+        return None
+    return {"name": str(name or "")[:80], "lat": la, "lon": lo}
+
+
+def render_map_preview(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]], title: str = "", width: int = 640,
+                       offline: bool = False) -> bytes:
+    """JPEG dell'ultimo fotogramma della clip mappa (stesso disegno del video), per l'anteprima nella web app."""
+    if a is None and b is None:
+        raise ValueError("Mappa senza luoghi: scegli partenza e/o arrivo")
+    W = max(320, min(1920, int(width)))
+    W -= W % 2
+    H = W * 9 // 16
+    H -= H % 2
+    a, b = a or b, b or a
+    e = mv.TimelineEntry(id="preview", kind="map", duration=mv.MAP_DUR, map_from=a, map_to=b, map_manual=True,
+                         location_name=title or "", distance_km=0.0)
+    with _MAP_LOCK:
+        if "geo" not in _MAP_GEO:
+            try:
+                _MAP_GEO["geo"] = mv.LocalItalianGeoDB(offline=True, auto_download=False)
+            except Exception:
+                _MAP_GEO["geo"] = None
+        seg = mv.MapSegment(e, W, H, _MAP_GEO["geo"], offline)
+        frame = seg.frame(seg.duration)
+    buf = io.BytesIO()
+    Image.fromarray(frame).save(buf, "JPEG", quality=85)
+    return buf.getvalue()
+
+
+# Preferenze di questo PC: condivise con la CLI (radici media), vedi montaggio_vacanze.settings_path
+settings_path = mv.settings_path
+load_settings = mv.load_settings
+save_settings = mv.save_settings
+
+
+def is_project_file(p: Path) -> Optional[Dict[str, Any]]:
+    """Ritorna il contenuto se il .json e' un progetto MontaggioVacanze, altrimenti None."""
+    try:
+        if p.stat().st_size > 200 * 1024 * 1024:
+            return None
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(d, dict) or ("entries" not in d and d.get("app") != mv.APP_NAME):
+        return None
+    return d
+
+
+def human_mb(n: int) -> str:
+    return f"{n / 1e6:.1f}"
+
+
+def next_free_variant(path: Path) -> Path:
+    """file.mp4 -> file_v2.mp4 (o _v3, ...) non esistente."""
+    stem = re.sub(r"_v\d+$", "", path.stem)
+    for i in range(2, 1000):
+        cand = path.with_name(f"{stem}_v{i}{path.suffix}")
+        if not cand.exists():
+            return cand
+    return path.with_name(f"{stem}_{int(time.time())}{path.suffix}")
+
+
+def user_dir(*names: str) -> Optional[Path]:
+    """Cartella utente localizzata (XDG su Linux, nomi inglesi/italiani altrove)."""
+    home = Path.home()
+    xdg_key = {"Desktop": "DESKTOP", "Downloads": "DOWNLOAD", "Videos": "VIDEOS", "Pictures": "PICTURES"}.get(names[0])
+    if xdg_key and shutil.which("xdg-user-dir"):
+        try:
+            out = subprocess.run(["xdg-user-dir", xdg_key], capture_output=True, text=True, timeout=2).stdout.strip()
+            if out and Path(out).is_dir() and Path(out) != home:
+                return Path(out)
+        except Exception:
+            pass
+    for n in names:
+        p = home / n
+        if p.is_dir():
+            return p
+    return None
+
+
+def quick_counts(path: Path, max_entries: int = 6000, max_depth: int = 4, budget_s: float = 0.6) -> Dict[str, int]:
+    """Conteggio rapido (limitato) di media / mp3 / mp4 sotto una cartella. media_here/raw_here: solo nella cartella,
+    media_sub/raw_sub: nelle sottocartelle (RAW contati a parte, non inclusi in media)."""
+    counts = {"media": 0, "mp3": 0, "mp4": 0, "truncated": 0, "media_here": 0, "media_sub": 0, "raw_here": 0,
+              "raw_sub": 0, "subdirs": 0}
+    t0 = time.time()
+    seen = 0
+    stack: List[Tuple[Path, int]] = [(path, 0)]
+    while stack:
+        d, depth = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for de in it:
+                    if de.name.startswith("."):
+                        continue
+                    seen += 1
+                    if seen > max_entries or time.time() - t0 > budget_s:
+                        counts["truncated"] = 1
+                        return counts
+                    try:
+                        if de.is_dir(follow_symlinks=False):
+                            if depth == 0:
+                                counts["subdirs"] += 1
+                            if depth < max_depth:
+                                stack.append((Path(de.path), depth + 1))
+                            continue
+                    except OSError:
+                        continue
+                    ext = os.path.splitext(de.name)[1].lower()
+                    if ext in mv.PHOTO_EXTS or ext in mv.VIDEO_EXTS:
+                        counts["media"] += 1
+                        counts["media_here" if depth == 0 else "media_sub"] += 1
+                    elif ext in mv.RAW_EXTS:
+                        counts["raw_here" if depth == 0 else "raw_sub"] += 1
+                    if ext == ".mp3":
+                        counts["mp3"] += 1
+                    if ext == ".mp4":
+                        counts["mp4"] += 1
+        except OSError:
+            continue
+    return counts
+
+
+def is_desktop_session() -> bool:
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+        return False
+    if sys.platform.startswith("linux"):
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return sys.platform in ("darwin", "win32")
+
+
+# =============================================================================
+#  Job runner (analisi / anteprima / render) in sottoprocesso
+# =============================================================================
+class JobManager:
+    def __init__(self, workdir: Path):
+        self.workdir = workdir
+        self.lock = threading.Lock()
+        self.proc: Optional[subprocess.Popen] = None
+        self.reset()
+
+    def reset(self) -> None:
+        self.mode = ""
+        self.name = ""
+        self.status = "idle"
+        self.lines: List[str] = []
+        self.progress = 0.0
+        self.stage = ""
+        self.eta = ""
+        self.output = ""
+        self.returncode: Optional[int] = None
+        self.started = 0.0
+        self.ended = 0.0
+
+    def snapshot(self, since: int = 0) -> Dict[str, Any]:
+        with self.lock:
+            return {"mode": self.mode, "name": self.name, "status": self.status, "progress": round(self.progress, 1),
+                    "stage": self.stage, "eta": self.eta, "output": self.output, "returncode": self.returncode,
+                    "lines": self.lines[since:], "next": len(self.lines),
+                    "elapsed": round((self.ended or time.time()) - self.started, 1) if self.started else 0,
+                    "output_exists": bool(self.output) and Path(self.output).exists()}
+
+    def start(self, mode: str, name: str, cmd: List[str], output: str = "") -> None:
+        with self.lock:
+            if self.proc is not None and self.proc.poll() is None:
+                raise RuntimeError("Un'elaborazione e' gia' in corso")
+            self.reset()
+            self.mode, self.name, self.status, self.started = mode, name, "running", time.time()
+            self.output = output
+            self.lines.append("$ " + " ".join(cmd))
+        env = dict(os.environ, PYTHONUNBUFFERED="1", MV_PROGRESS_FINE="1", PYTHONIOENCODING="utf-8")
+        kw: Dict[str, Any] = {}
+        if os.name == "nt":
+            kw["creationflags"] = 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        else:
+            kw["start_new_session"] = True
+        self.proc = subprocess.Popen(cmd, cwd=str(self.workdir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     env=env, text=True, encoding="utf-8", errors="replace", bufsize=1, **kw)
+        threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+
+    def _reader(self, proc: subprocess.Popen) -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            with self.lock:
+                m = re.match(r"\[PROGRESS\]\s+(.+?)\s+([\d.]+)%(?:\s+ETA\s+(\S+))?", line)
+                if m:
+                    self.stage, self.progress, self.eta = m.group(1), float(m.group(2)), m.group(3) or ""
+                    continue
+                m = re.match(r"\[OUTPUT\]\s+(.+)$", line)
+                if m:
+                    self.output = m.group(1).strip()
+                self.lines.append(line)
+                if len(self.lines) > 5000:
+                    self.lines = self.lines[-4000:]
+        rc = proc.wait()
+        with self.lock:
+            self.returncode = rc
+            self.ended = time.time()
+            if self.status == "cancelled":
+                self.lines.append("■ Annullato dall'utente")
+            elif rc == 0:
+                self.status, self.progress = "done", 100.0
+                self.lines.append("✓ Completato")
+            else:
+                self.status = "error"
+                self.lines.append(f"✕ Terminato con codice {rc}")
+
+    def cancel(self) -> bool:
+        with self.lock:
+            p = self.proc
+            if p is None or p.poll() is not None:
+                return False
+            self.status = "cancelled"
+        try:
+            if os.name == "nt":
+                p.send_signal(signal.CTRL_BREAK_EVENT)  # type: ignore[attr-defined]
+                time.sleep(0.5)
+                p.kill()
+            else:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        return True
+
+
+def cli_flags_from_options(opts: Dict[str, Any]) -> List[str]:
+    f: List[str] = []
+
+    def num(key: str, flag: str) -> None:
+        if opts.get(key) not in (None, ""):
+            f.extend([flag, str(opts[key])])
+
+    num("min_photo_dur", "--min-photo-dur")
+    num("max_photo_dur", "--max-photo-dur")
+    num("max_video_dur", "--max-video-dur")
+    num("map_min_items", "--map-min-items")
+    num("map_min_km", "--map-min-km")
+    num("vertical_crop", "--vertical-crop")
+    num("duck_level", "--duck-level")
+    num("infer_location_min", "--infer-location-min")
+    num("infer_location_other_min", "--infer-location-other-min")
+    if opts.get("name_match") in ("strict", "loose", "off"):
+        f.extend(["--name-match", opts["name_match"]])
+    if opts.get("place_detail") in ("localita", "quartiere", "citta", "paese"):
+        f.extend(["--place-detail", opts["place_detail"]])
+    if opts.get("vertical_bg") in ("dark", "blur", "black"):
+        f.extend(["--vertical-bg", opts["vertical_bg"]])
+    for key, flag in (("highlights", "--no-highlights"), ("straighten", "--no-straighten"), ("fix_anomalies", "--no-fix-anomalies"),
+                      ("map", "--no-map"), ("trim_silence", "--no-trim-silence"), ("beat_sync", "--no-beat-sync"),
+                      ("chapters", "--no-chapters"), ("video_audio", "--no-video-audio")):
+        if key in opts and not opts[key]:
+            f.append(flag)
+    if "recursive" in opts and not opts["recursive"]:
+        f.append("--no-recursive")
+    for key, flag in (("keep_duplicates", "--keep-duplicates"), ("offline", "--offline"), ("cpu", "--cpu"),
+                      ("include_raw", "--include-raw")):
+        if opts.get(key):
+            f.append(flag)
+    return f
+
+
+def count_in_video(ents: List[Dict[str, Any]], flt: Optional[Dict[str, Any]]) -> int:
+    """Elementi che finiscono nel video: inclusi e non scartati dal filtro media."""
+    active = mv.media_filter_active(flt)
+    f = {**mv.normalize_media_filter(flt), "_norm": True} if active else None
+    n = 0
+    for d in ents:
+        if not isinstance(d, dict) or not d.get("include"):
+            continue
+        if f is not None:
+            ns = argparse.Namespace(kind=d.get("kind", "photo"), filter_override=bool(d.get("filter_override")), timestamp=d.get("timestamp"),
+                                    rel_path=d.get("rel_path", ""), device=d.get("device", ""))
+            if mv.media_filter_reason(ns, f):
+                continue
+        n += 1
+    return n
+
+
+# =============================================================================
+#  Miniature e anteprime
+# =============================================================================
+class ThumbService:
+    def __init__(self):
+        THUMB_DIR.mkdir(parents=True, exist_ok=True)
+        self.mem: "OrderedDict[Tuple[str, int], np.ndarray]" = OrderedDict()
+        self.lock = threading.Lock()
+
+    def _key(self, path: Path, size: int, extra: str = "") -> Path:
+        st = path.stat()
+        h = hashlib.sha1(f"{path}|{st.st_mtime}|{st.st_size}|{size}|{extra}".encode()).hexdigest()
+        return THUMB_DIR / f"{h}.jpg"
+
+    def base_image(self, path: Path, size: int) -> np.ndarray:
+        key = (str(path), size)
+        with self.lock:
+            if key in self.mem:
+                self.mem.move_to_end(key)
+                return self.mem[key]
+        img = mv.load_image_rgb(path, max_side=size)
+        with self.lock:
+            self.mem[key] = img
+            while len(self.mem) > 12:
+                self.mem.popitem(last=False)
+        return img
+
+    @staticmethod
+    def encode_jpeg(img: np.ndarray, quality: int = 85) -> bytes:
+        buf = io.BytesIO()
+        Image.fromarray(img).save(buf, "JPEG", quality=quality)
+        return buf.getvalue()
+
+    def photo(self, path: Path, size: int, edits: Optional[Dict[str, Any]]) -> bytes:
+        if edits is None:
+            cache = self._key(path, size, "plain")
+            if cache.exists():
+                return cache.read_bytes()
+            data = self.encode_jpeg(self.base_image(path, size))
+            try:
+                cache.write_bytes(data)
+            except OSError:
+                pass
+            return data
+        img = self.base_image(path, size)
+        out, _fc, _fb = mv.apply_photo_edits_and_enhance(img, edits, None, None, is_v1=bool(edits.get("is_v1")))
+        return self.encode_jpeg(out, 88)
+
+    def video(self, path: Path, size: int, t: float = 0.5) -> bytes:
+        cache = self._key(path, size, f"video{t:.1f}")
+        if cache.exists():
+            return cache.read_bytes()
+        vf = f"{mv.SAR_FILTER},scale='if(gt(iw,ih),{size},-2)':'if(gt(iw,ih),-2,{size})'"
+        data = b""
+        for tt in (t, 0.0):
+            res = mv.run_ffmpeg(["-loglevel", "error", "-ss", f"{tt:.2f}", "-i", str(path), "-frames:v", "1", "-vf", vf,
+                                 "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4", "-"], timeout=60)
+            if res.returncode == 0 and res.stdout:
+                data = res.stdout
+                break
+        if not data:
+            img = np.full((size * 9 // 16, size, 3), 40, np.uint8)
+            data = self.encode_jpeg(img)
+        else:
+            try:
+                cache.write_bytes(data)
+            except OSError:
+                pass
+        return data
+
+
+def parse_edits(q: Dict[str, List[str]]) -> Optional[Dict[str, Any]]:
+    """Parametri editor dalla query string (stessi nomi dei campi del manifest)."""
+    if q.get("orig", ["0"])[0] == "1":
+        return {"rotate_deg": 0, "straighten_deg": 0.0, "adj_auto": False, "is_v1": True}
+    keys = set(mv.EDIT_FIELDS) | {"is_v1"}
+    if not any(k in q for k in keys):
+        return None
+    e: Dict[str, Any] = {}
+    for k in mv.EDIT_FIELDS:
+        if k not in q:
+            continue
+        v = q[k][0]
+        if k == "adj_auto":
+            e[k] = True if v == "true" else (False if v == "false" else None)
+        elif k == "rotate_deg":
+            try:
+                e[k] = int(float(v)) % 360
+            except ValueError:
+                e[k] = 0
+        else:
+            try:
+                e[k] = float(v)
+            except ValueError:
+                e[k] = 0.0
+    e["is_v1"] = q.get("is_v1", ["0"])[0] in ("1", "true")
+    if "adj_auto" not in e:
+        e["adj_auto"] = None
+    return e
+
+
+# =============================================================================
+#  Handler HTTP
+# =============================================================================
+class ManifestHandler(BaseHTTPRequestHandler):
+    server_version = "ManifestStudio/" + mv.APP_VERSION
+    workdir: Path = Path.cwd()
+    jobs: Optional[JobManager] = None
+    thumbs: Optional[ThumbService] = None
+    python_exe: str = sys.executable
+    quiet: bool = True
+    remember: bool = False  # salva la cartella progetti scelta nelle preferenze
+
+    # ---- helpers -----------------------------------------------------------
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+        if not self.quiet:
+            sys.stderr.write("[web] " + (fmt % args) + "\n")
+
+    def _send(self, code: int, body: bytes, ctype: str, extra: Optional[Dict[str, str]] = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def _json(self, obj: Any, code: int = 200) -> None:
+        self._send(code, json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8"), "application/json; charset=utf-8")
+
+    def _err(self, msg: str, code: int = 400) -> None:
+        self._json({"ok": False, "error": msg}, code)
+
+    def _body(self) -> Dict[str, Any]:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0:
+            return {}
+        raw = self.rfile.read(n)
+        return json.loads(raw.decode("utf-8"))
+
+    def _manifest_path(self, name: str) -> Path:
+        name = Path(str(name or "")).name
+        if not name.lower().endswith(".json"):
+            name += ".json"
+        if not re.match(r"^[\w\-. ()àèéìòù]+\.json$", name, re.IGNORECASE):
+            raise ValueError("Nome progetto non valido")
+        return self.workdir / name
+
+    # ---- routing -----------------------------------------------------------
+    def do_HEAD(self) -> None:  # noqa: N802
+        self.do_GET()
+
+    def do_GET(self) -> None:  # noqa: N802
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        routes = {"/": self.page_index, "/index.html": self.page_index, "/api/manifests": self.api_manifests,
+                  "/api/manifest": self.api_manifest_get, "/api/browse": self.api_browse, "/api/check-output": self.api_check_output,
+                  "/api/mp3-duration": self.api_mp3_duration, "/api/thumb": self.api_thumb, "/api/video": self.api_video,
+                  "/api/job": self.api_job, "/api/info": self.api_info, "/api/camera": self.api_camera,
+                  "/api/map-preview": self.api_map_preview,
+                  "/api/workdir": self.api_workdir_get, "/api/media-roots": self.api_media_roots_get}
+        fn = routes.get(u.path)
+        if fn is None:
+            return self._err("Non trovato", 404)
+        try:
+            fn(q)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except FileNotFoundError as e:
+            self._err(f"File non trovato: {e}", 404)
+        except Exception as e:  # pragma: no cover - errore inatteso
+            self._err(f"{type(e).__name__}: {e}", 500)
+
+    def do_POST(self) -> None:  # noqa: N802
+        u = urllib.parse.urlparse(self.path)
+        routes = {"/api/manifest": self.api_manifest_post, "/api/new-project": self.api_new_project, "/api/run": self.api_run,
+                  "/api/cancel": self.api_cancel, "/api/workdir": self.api_workdir_post,
+                  "/api/open-project": self.api_open_project, "/api/mkdir": self.api_mkdir,
+                  "/api/media-roots": self.api_media_roots_post, "/api/migrate": self.api_migrate}
+        fn = routes.get(u.path)
+        if fn is None:
+            return self._err("Non trovato", 404)
+        try:
+            fn(self._body())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except (ValueError, RuntimeError) as e:
+            self._err(str(e), 400)
+        except Exception as e:  # pragma: no cover
+            self._err(f"{type(e).__name__}: {e}", 500)
+
+    # ---- pagine --------------------------------------------------------------
+    def page_index(self, q) -> None:
+        html = INDEX_HTML.replace("__APP_VERSION__", mv.APP_VERSION).replace("__APP_TITLE__", APP_TITLE)
+        self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+
+    def api_info(self, q) -> None:
+        self._json({"ok": True, "version": mv.APP_VERSION, "workdir": str(self.workdir), "platform": platform.system(),
+                    "raw_ok": mv.RAW_OK,
+                    "home": str(Path.home())})
+
+    # ---- progetti --------------------------------------------------------------
+    def api_manifests(self, q) -> None:
+        items = []
+        roots = mv.load_media_roots()
+        try:
+            files = sorted(self.workdir.glob("*.json"), key=lambda x: -x.stat().st_mtime)
+        except OSError:
+            files = []
+        for p in files:
+            d = is_project_file(p)
+            if d is None:
+                continue
+            mv.localize_manifest_dict(d, roots)
+            ents = d.get("entries") or []
+            out = d.get("output") or ""
+            items.append({"name": p.name, "title": d.get("title", ""), "media_dir": d.get("media_dir", ""),
+                          "output": out, "output_exists": bool(out) and Path(out).exists(),
+                          "entries": len(ents), "included": count_in_video(ents, d.get("media_filter")),
+                          "mtime": p.stat().st_mtime})
+        legacy = [p.name for p in mv.find_projects(SCRIPT_DIR)] if self.workdir.resolve() != SCRIPT_DIR.resolve() else []
+        self._json({"ok": True, "workdir": str(self.workdir), "workdir_exists": self.workdir.is_dir(),
+                    "recent": self._recent(), "manifests": items, "code_dir": str(SCRIPT_DIR), "legacy": legacy,
+                    "media_roots": mv.load_media_roots()})
+
+    # ---- cartella progetti scelta dall'utente -------------------------------
+    def _recent(self) -> List[str]:
+        rec = [r for r in (load_settings().get("recent") or []) if isinstance(r, str)] if self.remember else []
+        out = [str(self.workdir)] + [r for r in rec if r != str(self.workdir) and Path(r).is_dir()]
+        return out[:8]
+
+    def _set_workdir(self, p: Path) -> Path:
+        p = p.expanduser().resolve()
+        if not p.is_dir():
+            raise ValueError(f"Cartella non trovata: {p}")
+        if mv.is_inside_code_dir(p, SCRIPT_DIR):
+            raise ValueError(f"{p} e' la cartella del codice dell'app: i progetti vanno in una cartella dati separata "
+                             f"(es. {mv.default_projects_dir()})")
+        cls = type(self)
+        old = str(cls.workdir)
+        cls.workdir = p
+        if cls.jobs is not None:
+            cls.jobs.workdir = p
+        if self.remember:
+            st = load_settings()
+            rec = [str(p), old] + [r for r in (st.get("recent") or []) if isinstance(r, str)]
+            rec = [r for i, r in enumerate(rec) if r not in rec[:i]]
+            st.update({"workdir": str(p), "recent": rec[:8]})
+            save_settings(st)
+        return p
+
+    def api_workdir_get(self, q) -> None:
+        self._json({"ok": True, "workdir": str(self.workdir), "recent": self._recent()})
+
+    def api_workdir_post(self, body: Dict[str, Any]) -> None:
+        raw = str(body.get("path") or "").strip()
+        if not raw:
+            raise ValueError("Indica una cartella")
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = self.workdir / p
+        if body.get("create") and not p.exists():
+            p.mkdir(parents=True, exist_ok=True)
+        p = self._set_workdir(p)
+        self._json({"ok": True, "workdir": str(p), "recent": self._recent()})
+
+    def api_open_project(self, body: Dict[str, Any]) -> None:
+        p = Path(str(body.get("path") or "").strip()).expanduser()
+        if not p.is_file() or p.suffix.lower() != ".json":
+            raise ValueError("Scegli un file di progetto .json")
+        if is_project_file(p) is None:
+            raise ValueError(f"{p.name} non e' un progetto MontaggioVacanze")
+        self._manifest_path(p.name)  # valida il nome
+        wd = self._set_workdir(p.parent)
+        self._json({"ok": True, "workdir": str(wd), "name": p.name})
+
+    # ---- nuova cartella dal selettore ------------------------------------------
+    def api_mkdir(self, body: Dict[str, Any]) -> None:
+        parent = Path(str(body.get("parent") or "").strip()).expanduser()
+        name = str(body.get("name") or "").strip()
+        if not parent.is_absolute() or not parent.is_dir():
+            raise ValueError("Cartella di partenza non valida")
+        if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name or len(name) > 200:
+            raise ValueError("Nome cartella non valido (niente / \\ e non vuoto)")
+        p = parent / name
+        if p.exists():
+            raise ValueError(f"Esiste gia': {p}")
+        try:
+            p.mkdir()
+        except OSError as e:
+            raise ValueError(f"Impossibile creare la cartella: {e.strerror or e}") from e
+        self._json({"ok": True, "path": str(p.resolve())})
+
+    # ---- radici media di questo PC ----------------------------------------------
+    def api_media_roots_get(self, q) -> None:
+        st = mv.normalize_media_roots(load_settings().get("media_roots"))
+        eff = mv.load_media_roots()
+        self._json({"ok": True, "roots": [{"name": k, "path": v, "exists": Path(v).is_dir(), "env": st.get(k) != v}
+                                          for k, v in sorted(eff.items())],
+                    "data_dir": str(mv.default_data_dir()), "code_dir": str(SCRIPT_DIR)})
+
+    def api_media_roots_post(self, body: Dict[str, Any]) -> None:
+        rows = body.get("roots") or []
+        if not isinstance(rows, list):
+            raise ValueError("Formato non valido")
+        roots: Dict[str, str] = {}
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            name, path = str(r.get("name") or "").strip().upper(), str(r.get("path") or "").strip()
+            if not name and not path:
+                continue
+            if not mv._ROOT_NAME_RE.match(name):
+                raise ValueError(f"Nome radice non valido: '{name}' (lettere, numeri, _ e -)")
+            if not path or not Path(path).expanduser().is_absolute():
+                raise ValueError(f"Percorso non valido per {name}: serve un percorso assoluto")
+            roots[name] = str(Path(path).expanduser())
+        st = load_settings()
+        st["media_roots"] = roots
+        save_settings(st)
+        self.api_media_roots_get({})
+
+    def api_migrate(self, body: Dict[str, Any]) -> None:
+        if mv.is_inside_code_dir(self.workdir, SCRIPT_DIR):
+            raise ValueError("Scegli prima una cartella progetti fuori dalla cartella del codice")
+        res = mv.migrate_projects(SCRIPT_DIR, self.workdir, move_outputs=body.get("outputs", True) is not False)
+        self._json({"ok": True, **res})
+
+    def api_manifest_get(self, q) -> None:
+        p = self._manifest_path(q.get("name", [""])[0])
+        if not p.exists():
+            return self._err("Progetto non trovato", 404)
+        data = mv.read_manifest_json(p)  # percorsi adattati a questo PC (radici media, media_dir/rel_path)
+        if isinstance(data, dict):
+            md = str(data.get("media_dir") or "")
+            ents = [d for d in data.get("entries") or [] if isinstance(d, dict) and d.get("kind") != "map"]
+            missing = sum(1 for d in ents if not Path(str(d.get("path") or "")).exists())
+            data["_local"] = {"media_dir_exists": bool(md) and Path(md).is_dir(), "missing": missing, "media": len(ents),
+                              "music_dir_exists": (not data.get("music_dir")) or Path(str(data["music_dir"])).exists()}
+        self._json(data)
+
+    def api_manifest_post(self, body: Dict[str, Any]) -> None:
+        p = self._manifest_path(body.get("name", ""))
+        data = body.get("data")
+        if not isinstance(data, dict):
+            raise ValueError("Dati del manifest mancanti")
+        data.pop("_local", None)
+        data.setdefault("app", mv.APP_NAME)
+        data.setdefault("version", mv.MANIFEST_VERSION)
+        data["saved"] = mv.dt_to_iso(__import__("datetime").datetime.now())
+        mv.write_manifest_json(p, data)
+        self._json({"ok": True, "name": p.name, "saved": data["saved"]})
+
+    def api_new_project(self, body: Dict[str, Any]) -> None:
+        if str(body.get("workdir") or "").strip():
+            wd = Path(str(body["workdir"]).strip()).expanduser()
+            if not wd.exists():
+                wd.mkdir(parents=True, exist_ok=True)
+            if wd.resolve() != self.workdir:
+                self._set_workdir(wd)
+        p = self._manifest_path(body.get("name", ""))
+        media = str(body.get("media_dir") or "").strip()
+        if not media or not Path(media).expanduser().is_dir():
+            raise ValueError("Cartella media non valida")
+        if mv.is_inside_code_dir(self.workdir, SCRIPT_DIR):
+            raise ValueError("La cartella progetti e' quella del codice dell'app: scegline una separata")
+        if p.exists() and not body.get("overwrite"):
+            raise ValueError(f"Il progetto {p.name} esiste gia'")
+        out = str(body.get("output") or "").strip() or str(self.workdir / (p.stem + ".mp4"))
+        opts = dict(body.get("options") or {})
+        for k in ("min_photo_dur", "max_photo_dur", "max_video_dur"):
+            if body.get(k) not in (None, ""):
+                opts[k] = float(body[k])
+        data = {"app": mv.APP_NAME, "version": mv.MANIFEST_VERSION, "media_dir": str(Path(media).expanduser().resolve()),
+                "music_dir": str(Path(body["music_dir"]).expanduser().resolve()) if body.get("music_dir") else "",
+                "output": str(Path(out).expanduser().resolve()), "title": body.get("title", ""),
+                "subtitle": body.get("subtitle", ""), "options": opts, "entries": []}
+        mv.write_manifest_json(p, data, backup=False)
+        self._start_job("analyze", p, data)
+        self._json({"ok": True, "name": p.name})
+
+    # ---- job ---------------------------------------------------------------------
+    def _start_job(self, mode: str, p: Path, data: Dict[str, Any], output: Optional[str] = None) -> str:
+        assert self.jobs is not None
+        cmd = [self.python_exe, str(MV_SCRIPT)]
+        out = output or data.get("output") or str(self.workdir / (p.stem + ".mp4"))
+        if mode == "analyze":
+            cmd += ["--media-dir", data["media_dir"]]
+            if data.get("music_dir"):
+                cmd += ["--music-dir", data["music_dir"]]
+            cmd += ["-o", out, "--title", data.get("title", "")]
+            if data.get("subtitle"):
+                cmd += ["--subtitle", data["subtitle"]]
+            cmd += cli_flags_from_options(data.get("options") or {})
+            cmd += ["--dry-run", "--export-manifest", str(p)]
+            out_file = ""
+        elif mode in ("preview", "preview360"):
+            o = Path(out)
+            out_file = str(o.with_name(o.stem + "_preview.mp4"))
+            Path(out_file).parent.mkdir(parents=True, exist_ok=True)
+            cmd += ["--from-manifest", str(p), "--preview", "-o", out_file]
+            if mode == "preview360":
+                cmd += ["--preview-res", "360"]
+        elif mode == "render":
+            out_file = str(Path(out).expanduser())
+            Path(out_file).parent.mkdir(parents=True, exist_ok=True)  # crea la cartella padre dell'output
+            cmd += ["--from-manifest", str(p), "-o", out_file]
+        else:
+            raise ValueError("Modalita' sconosciuta")
+        self.jobs.start(mode, p.name, cmd, out_file)
+        return out_file
+
+    def api_run(self, body: Dict[str, Any]) -> None:
+        p = self._manifest_path(body.get("name", ""))
+        if not p.exists():
+            raise ValueError("Progetto non trovato")
+        data = mv.read_manifest_json(p)
+        mode = body.get("mode", "")
+        if mode == "analyze" and not data.get("media_dir"):
+            raise ValueError("Il progetto non ha una cartella media")
+        out = self._start_job(mode, p, data, body.get("output") or None)
+        self._json({"ok": True, "output": out})
+
+    def api_job(self, q) -> None:
+        assert self.jobs is not None
+        since = int(q.get("since", ["0"])[0] or 0)
+        self._json({"ok": True, **self.jobs.snapshot(since)})
+
+    def api_cancel(self, body: Dict[str, Any]) -> None:
+        assert self.jobs is not None
+        self._json({"ok": True, "cancelled": self.jobs.cancel()})
+
+    # ---- browser cartelle --------------------------------------------------------
+    def shortcuts(self) -> List[Dict[str, str]]:
+        cands: List[Tuple[str, Optional[Path]]] = [
+            ("🏠 Home", Path.home()), ("📂 Progetti", self.workdir), ("🖥 Scrivania", user_dir("Desktop", "Scrivania")),
+            ("⬇ Scaricati", user_dir("Downloads", "Scaricati")), ("🎞 Video", user_dir("Videos", "Video", "Movies", "Filmati")),
+            ("🖼 Immagini", user_dir("Pictures", "Immagini")), ("💽 /mnt", Path("/mnt")), ("💾 /media", Path("/media")),
+        ]
+        if os.name == "nt":
+            for letter in string.ascii_uppercase:
+                d = Path(f"{letter}:\\")
+                if d.exists():
+                    cands.append((f"💽 {letter}:", d))
+        if sys.platform == "darwin":
+            cands.append(("💾 /Volumes", Path("/Volumes")))
+        out, seen = [], set()
+        for label, p in cands:
+            if p is not None and p.is_dir() and str(p) not in seen:
+                seen.add(str(p))
+                out.append({"label": label, "path": str(p)})
+        return out
+
+    def api_browse(self, q) -> None:
+        kind = q.get("kind", ["media"])[0]
+        raw = q.get("path", [""])[0]
+        p = Path(raw).expanduser() if raw else self.workdir
+        if p.is_file():
+            p = p.parent
+        while not p.is_dir() and p != p.parent:
+            p = p.parent
+        p = p.resolve()
+        dirs, mp4s, files = [], [], []
+        try:
+            for de in sorted(os.scandir(p), key=lambda d: d.name.lower()):
+                if de.name.startswith("."):
+                    continue
+                try:
+                    if de.is_dir():
+                        dirs.append({"name": de.name, "path": de.path})
+                    elif kind == "output" and de.name.lower().endswith(".mp4"):
+                        mp4s.append({"name": de.name, "path": de.path, "size_mb": human_mb(de.stat().st_size)})
+                    elif kind == "mp3" and de.name.lower().endswith(".mp3"):
+                        files.append({"name": de.name, "path": de.path})
+                    elif kind in ("project", "workdir") and de.name.lower().endswith(".json") \
+                            and len(files) < 300 and is_project_file(Path(de.path)) is not None:
+                        files.append({"name": de.name, "path": de.path, "project": True})
+                except OSError:
+                    continue
+        except PermissionError:
+            return self._json({"ok": False, "error": "Permesso negato", "path": str(p), "parent": str(p.parent),
+                               "shortcuts": self.shortcuts(), "dirs": [], "counts": {}, "mp4s": []})
+        self._json({"ok": True, "path": str(p), "parent": str(p.parent) if p.parent != p else "", "kind": kind,
+                    "shortcuts": self.shortcuts(), "dirs": dirs[:2000], "counts": quick_counts(p), "mp4s": mp4s,
+                    "files": files[:500], "sep": os.sep})
+
+    def api_check_output(self, q) -> None:
+        raw = q.get("path", [""])[0].strip()
+        if not raw:
+            return self._json({"ok": True, "exists": False, "path": ""})
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = self.workdir / p
+        exists = p.is_file()
+        info = {"ok": True, "path": str(p), "exists": exists, "parent_exists": p.parent.is_dir(),
+                "v2_path": str(next_free_variant(p)) if exists else ""}
+        if exists:
+            info["size_mb"] = human_mb(p.stat().st_size)
+            info["url"] = "/api/video?path=" + urllib.parse.quote(str(p))
+        self._json(info)
+
+    def api_mp3_duration(self, q) -> None:
+        d = q.get("dir", [""])[0]
+        files = mv.list_music_files(str(Path(d).expanduser())) if d else []
+        out, durs = [], []
+        for f in files:
+            dur = mv.probe_audio_duration(f)
+            durs.append(dur)
+            out.append({"name": f.name, "duration": round(dur, 2)})
+        total = sum(durs) - mv.MUSIC_CROSSFADE * max(0, len([x for x in durs if x > 0]) - 1) if durs else 0.0
+        self._json({"ok": True, "files": out, "total": round(max(0.0, total), 2), "count": len(files),
+                    "crossfade": mv.MUSIC_CROSSFADE, "trim_note": "stima prima della rimozione dei silenzi"})
+
+    # ---- media -------------------------------------------------------------------
+    def api_camera(self, q) -> None:
+        """Marca/modello della fotocamera (per i manifest creati prima che il campo device esistesse)."""
+        p = Path(q.get("path", [""])[0])
+        if not p.is_file():
+            return self._err("File non trovato", 404)
+        ext, dev = p.suffix.lower(), ""
+        try:
+            if ext in mv.VIDEO_EXTS:
+                dev = mv.probe_video_metadata(p).get("device", "") or ""
+            elif ext in mv.PHOTO_EXTS or ext in mv.RAW_EXTS:
+                dev = mv.extract_photo_metadata(p).get("device", "") or ""
+        except Exception:
+            dev = ""
+        self._json({"device": dev})
+
+    def api_map_preview(self, q) -> None:
+        g = lambda k, d="": q.get(k, [d])[0]  # noqa: E731
+        data = render_map_preview(map_point(g("fn"), g("fa"), g("fo")), map_point(g("tn"), g("ta"), g("to")),
+                                  g("title"), int(float(g("w", "640") or 640)))
+        self._send(200, data, "image/jpeg", {"Cache-Control": "private, max-age=300"})
+
+    def api_thumb(self, q) -> None:
+        assert self.thumbs is not None
+        p = Path(q.get("path", [""])[0])
+        if not p.is_file():
+            return self._err("File non trovato", 404)
+        size = int(float(q.get("size", ["360"])[0]))
+        size = max(64, min(2400, size))
+        ext = p.suffix.lower()
+        if ext in mv.VIDEO_EXTS:
+            t = float(q.get("t", ["0.5"])[0] or 0.5)
+            data = self.thumbs.video(p, size, t)
+        elif ext in mv.PHOTO_EXTS or ext in mv.RAW_EXTS:
+            data = self.thumbs.photo(p, size, parse_edits(q))
+        else:
+            return self._err("Formato non supportato", 415)
+        self._send(200, data, "image/jpeg", {"Cache-Control": "private, max-age=60"})
+
+    def api_video(self, q) -> None:
+        """Streaming video con supporto HTTP Range (206 Partial Content) e download."""
+        p = Path(q.get("path", [""])[0])
+        if not p.is_file() or p.suffix.lower() not in mv.VIDEO_EXTS:
+            return self._err("Video non trovato", 404)
+        size = p.stat().st_size
+        ctype = mimetypes.guess_type(str(p))[0] or "video/mp4"
+        if p.suffix.lower() in (".mov", ".m4v"):
+            ctype = "video/mp4"  # i browser riproducono .mov H.264 come mp4
+        rng = self.headers.get("Range")
+        start, end = 0, size - 1
+        code = 200
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)", rng.strip())
+            if m:
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else size - 1
+                elif m.group(2):  # suffisso: ultimi N byte
+                    start = max(0, size - int(m.group(2)))
+                end = min(end, size - 1)
+                if start > end or start >= size:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                code = 206
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        if q.get("download", ["0"])[0] == "1":
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(p.name)}")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(p, "rb") as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(1 << 20, remaining))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                remaining -= len(chunk)
+
+
+class StudioServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_server(host: str = "127.0.0.1", port: int = DEFAULT_PORT, workdir: Optional[Path] = None,
+                quiet: bool = True, remember: bool = False) -> StudioServer:
+    """remember=True: riparte dall'ultima cartella progetti scelta nella web app (se esiste ancora);
+    --workdir e' solo la cartella iniziale."""
+    wd = Path(workdir).expanduser().resolve() if workdir else mv.default_projects_dir().expanduser()
+    if remember:
+        last = load_settings().get("workdir")
+        if isinstance(last, str) and last and Path(last).is_dir() and not mv.is_inside_code_dir(last, SCRIPT_DIR):
+            wd = Path(last).resolve()
+    if mv.is_inside_code_dir(wd, SCRIPT_DIR):
+        alt = mv.default_projects_dir().expanduser()
+        sys.stderr.write(f"[avviso] {wd} e' la cartella del codice: uso la cartella dati {alt}\n")
+        wd = alt
+    wd.mkdir(parents=True, exist_ok=True)
+    wd = wd.resolve()
+    handler = type("BoundManifestHandler", (ManifestHandler,), {
+        "workdir": wd, "jobs": JobManager(wd), "thumbs": ThumbService(), "python_exe": sys.executable, "quiet": quiet,
+        "remember": remember})
+    return StudioServer((host, port), handler)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=f"{APP_TITLE} - web app locale")
+    ap.add_argument("--host", default="127.0.0.1", help="indirizzo di ascolto (0.0.0.0 per la rete locale)")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--workdir", default=None, help="cartella iniziale dei progetti .json (default: <cartella dati>/progetti, "
+                    "cioe' ~/MontaggioVacanze-dati/progetti o $MONTAGGIO_DATA_DIR/progetti); nella web app si puo' cambiare "
+                    "e viene ricordata. Non puo' essere la cartella del codice")
+    ap.add_argument("--migra-progetti", nargs="?", const=str(SCRIPT_DIR), default=None, metavar="DA",
+                    help="sposta i progetti .json (e i video prodotti accanto) dalla cartella DA (default: la cartella del "
+                    "codice) alla cartella progetti, poi esce")
+    ap.add_argument("--no-remember", action="store_true", help="non ricordare la cartella progetti scelta nella web app")
+    ap.add_argument("--no-browser", action="store_true", help="non aprire il browser")
+    ap.add_argument("--verbose", action="store_true", help="log delle richieste HTTP")
+    args = ap.parse_args(argv)
+    if args.migra_progetti:
+        dst = Path(args.workdir).expanduser() if args.workdir else None
+        if dst is None:
+            last = load_settings().get("workdir")
+            dst = Path(last) if isinstance(last, str) and last and not mv.is_inside_code_dir(last, SCRIPT_DIR) \
+                else mv.default_projects_dir()
+        if mv.is_inside_code_dir(dst, SCRIPT_DIR):
+            print("La cartella di destinazione e' dentro la cartella del codice: usa --workdir", file=sys.stderr)
+            return 2
+        res = mv.migrate_projects(Path(args.migra_progetti), dst)
+        print(f"Progetti spostati in {res['dst']}: {len(res['moved'])}")
+        for n in res["moved"]:
+            print("  🗂", n)
+        for n in res["outputs"]:
+            print("  🎬", n)
+        for e in res["errors"]:
+            print("  ⚠", e)
+        return 1 if res["errors"] else 0
+    srv = make_server(args.host, args.port, Path(args.workdir) if args.workdir else None, quiet=not args.verbose,
+                      remember=not args.no_remember)
+    host_show = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
+    url = f"http://{host_show}:{srv.server_address[1]}/"
+    print(f"{APP_TITLE} {mv.APP_VERSION}")
+    print(f"  cartella progetti: {srv.RequestHandlerClass.workdir}")  # type: ignore[attr-defined]
+    legacy = mv.find_projects(SCRIPT_DIR)
+    if legacy:
+        print(f"  ⚠ {len(legacy)} progetti ancora nella cartella del codice: spostali con --migra-progetti "
+              "o dal pulsante nella finestra 'Scegli il progetto'")
+    print(f"  apri: {url}   (Ctrl+C per uscire)", flush=True)
+    if not args.no_browser and is_desktop_session():
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nArresto...")
+    finally:
+        jobs = srv.RequestHandlerClass.jobs  # type: ignore[attr-defined]
+        if jobs is not None:
+            jobs.cancel()
+        srv.server_close()
+    return 0
+
+
+# =============================================================================
+#  Frontend (HTML/CSS/JS dark mode in un unico file)
+# =============================================================================
+INDEX_HTML = r"""<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manifest Studio</title>
+<style>
+:root{--bg:#121318;--panel:#1b1d24;--panel2:#23262f;--line:#2f333e;--text:#e7e8ec;--mute:#9a9fad;--acc:#4f8cff;--ok:#2fae61;--bad:#d64545;--warn:#e0a526;--r:10px}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,sans-serif}
+button,input,select{font:inherit;color:inherit}
+button{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:6px 11px;cursor:pointer;white-space:nowrap}
+button:hover{border-color:#4a5060;background:#2a2e38}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+button.ok{background:var(--ok);border-color:var(--ok);color:#fff}
+button.bad{background:var(--bad);border-color:var(--bad);color:#fff}
+button:disabled{opacity:.45;cursor:default}
+input[type=text],input[type=number],input[type=datetime-local],select{background:#14161c;border:1px solid var(--line);border-radius:7px;padding:6px 8px;min-width:0}
+input[type=number]{width:74px}
+header{position:sticky;top:0;z-index:20;background:#16181ecc;backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header h1{font-size:16px;margin:0 10px 0 0;white-space:nowrap}
+header .sp{flex:1}
+main{padding:14px 16px 160px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px;margin-bottom:12px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
+.row label.l{width:118px;color:var(--mute)}
+.row .grow{flex:1;min-width:220px}
+.badge{display:inline-block;padding:2px 8px;border-radius:20px;font-size:12px;border:1px solid var(--line);background:var(--panel2)}
+.badge.ok{background:#173d27;border-color:#2b7a4b;color:#9ff0bf}
+.badge.warn{background:#463812;border-color:#8c6d1d;color:#ffd77a}
+.mute{color:var(--mute)}
+.filters{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.filters button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.filters .cnt{opacity:.75;margin-left:4px;font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px;margin-top:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;display:flex;flex-direction:column}
+.card .bar{display:flex;align-items:center;justify-content:space-between;padding:6px 8px;font-weight:700;font-size:12.5px;letter-spacing:.3px}
+.card .bar.in{background:#1e6e3e;color:#eafff1}
+.card .bar.out{background:#8e2525;color:#ffecec}
+.card .bar.flt{background:#5b3f0f;color:#ffe7b8}
+.card .note .flt{color:#ffcf7a}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chips button{padding:4px 9px;font-size:12.5px}
+.chips button.off{background:#4a1d1d;border-color:#8e2525;color:#ffb3b3;text-decoration:line-through}
+.chips button.out{opacity:.4}
+.chips .cnt{opacity:.7;margin-left:4px;font-size:11.5px}
+#m-filter h3{font-size:13.5px;margin:14px 0 6px;color:#dfe3ec}
+#m-filter .frow{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:4px}
+#btn-filter.on{background:#5b3f0f;border-color:#b07a1c;color:#ffe7b8}
+.card .bar button{padding:3px 8px;font-size:12px;background:#00000030;border-color:#ffffff40;color:#fff}
+.card .th{position:relative;aspect-ratio:16/10;background:#0c0d10;cursor:zoom-in;overflow:hidden}
+.card .th img{width:100%;height:100%;object-fit:contain;display:block}
+.card.excl .th img{filter:grayscale(1) brightness(.45)}
+.card .tags{position:absolute;left:6px;top:6px;display:flex;gap:4px;flex-wrap:wrap}
+.card .tags span{background:#000a;border-radius:6px;padding:1px 6px;font-size:12px}
+.card .body{padding:8px;display:flex;flex-direction:column;gap:6px}
+.card .name{font-size:12px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card .loc{width:100%}
+.card .meta{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--mute)}
+.card .meta input{width:62px;padding:3px 6px}
+.card .note{font-size:12px;color:#c7cad3;min-height:16px}
+.card .note.forced{color:#9ff0bf}
+.mapth{width:100%;height:100%;display:flex;align-items:center;justify-content:center;flex-direction:column;background:radial-gradient(circle at 50% 40%,#22436a,#0f1b2b);color:#fff;font-weight:600;gap:6px;text-align:center;padding:10px}
+#jobpanel{position:fixed;left:0;right:0;bottom:0;z-index:30;background:#16181ef2;border-top:1px solid var(--line);padding:10px 16px;display:none}
+#jobpanel .pbar{height:10px;background:#0c0d10;border-radius:6px;overflow:hidden;flex:1;min-width:160px}
+#jobpanel .pbar div{height:100%;width:0;background:linear-gradient(90deg,#3b7cff,#41c48a);transition:width .3s}
+#joblog{display:none;max-height:200px;overflow:auto;background:#0b0c0f;border:1px solid var(--line);border-radius:8px;padding:8px;font:12px/1.35 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;margin-top:8px}
+#player{display:none;margin-top:8px}
+#dl{color:#cfe0ff;text-decoration:none}
+#player video{max-width:min(860px,100%);max-height:52vh;border-radius:8px;background:#000}
+.modal{position:fixed;inset:0;background:#000b;z-index:50;display:none;align-items:center;justify-content:center;padding:16px}
+.modal.show{display:flex}
+.modal .box{background:var(--panel);border:1px solid var(--line);border-radius:14px;max-width:760px;width:100%;max-height:92vh;overflow:auto;padding:16px 18px}
+.modal h2{margin:0 0 10px;font-size:17px}
+.modal .acts{display:flex;justify-content:flex-end;gap:8px;margin-top:14px;flex-wrap:wrap}
+.chk{display:inline-flex;gap:6px;align-items:center;margin-right:14px;white-space:nowrap}
+.blist{border:1px solid var(--line);border-radius:8px;max-height:300px;overflow:auto;margin-top:8px}
+.blist div{padding:6px 10px;border-bottom:1px solid #262a33;cursor:pointer}
+.blist div:hover{background:#262a33}
+.shortcuts{display:flex;gap:6px;flex-wrap:wrap}
+.shortcuts button{font-size:12.5px;padding:4px 9px}
+#lightbox .box{max-width:1280px;display:flex;gap:14px;flex-wrap:wrap}
+#lb-view{flex:1 1 640px;min-width:300px;display:flex;align-items:center;justify-content:center;background:#0b0c0f;border-radius:10px;min-height:50vh;position:relative}
+#lb-view img,#lb-view video{max-width:100%;max-height:78vh;display:block}
+#lb-side{flex:0 0 300px;display:flex;flex-direction:column;gap:8px}
+.sl{display:flex;flex-direction:column;gap:2px}
+.sl .h{display:flex;justify-content:space-between;font-size:13px}
+.sl input[type=range]{width:100%}
+.lb-nav{position:absolute;top:50%;transform:translateY(-50%);background:#0008;border:none;font-size:22px;padding:10px 12px}
+#lb-prev{left:6px}#lb-next{right:6px}
+.spin{position:absolute;right:10px;top:10px;font-size:12px;background:#000a;padding:2px 8px;border-radius:6px;display:none}
+#lb-map{border-top:1px solid var(--line);padding-top:8px;flex-direction:column;gap:6px}
+#lb-map select,#lb-map input[type=text]{width:100%}
+.mapth img.mapimg{width:100%;height:100%;object-fit:cover;position:absolute;inset:0}
+.card .addmap{padding:2px 6px;font-size:12px}
+#lb-view img.mapimg{max-width:100%;max-height:100%;object-fit:contain}
+#lb-time{border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:6px}
+#lb-time .row{margin:0;flex-wrap:wrap;gap:6px}
+#t-dt{color:inherit;color-scheme:dark}
+#t-devs table{width:100%;border-collapse:collapse;font-size:13px}
+#t-devs td,#t-devs th{padding:5px 6px;border-bottom:1px solid #262a33;text-align:left}
+#t-devs input{width:110px}
+#m-proj .box{max-width:860px}
+.plist{display:flex;flex-direction:column;gap:6px;max-height:46vh;overflow:auto;margin-top:8px}
+.pitem{display:flex;gap:12px;align-items:center;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 12px;cursor:pointer}
+.pitem:hover{border-color:var(--acc)}
+.pitem.cur{border-color:var(--ok)}
+.pitem .t{font-weight:600}
+.pitem .m{font-size:12px;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pitem .g{flex:1;min-width:0}
+#wdbar code{background:#0b0c0f;padding:3px 7px;border-radius:6px;word-break:break-all}
+.toast{position:fixed;right:16px;top:64px;z-index:80;background:#24324a;border:1px solid #3a5a8c;padding:8px 14px;border-radius:9px;display:none;max-width:420px}
+@media (max-width:700px){.row label.l{width:100%}#lb-side{flex:1 1 100%}}
+</style>
+</head>
+<body>
+<header>
+  <h1>🎬 Manifest Studio <span class="mute" style="font-weight:400">v__APP_VERSION__</span></h1>
+  <button id="btn-projects" title="Scegli il progetto e la cartella dei progetti">📂 Progetti</button>
+  <select id="projsel" title="Progetti .json nella cartella di lavoro"></select>
+  <button id="btn-new" class="pri">＋ Nuovo Progetto</button>
+  <button id="btn-reanalyze">🔄 Ri-analizza</button>
+  <button id="btn-save">💾 Salva</button>
+  <span id="savestate" class="mute"></span>
+  <span class="sp"></span>
+  <button id="btn-preview360" title="Anteprima rapida 640x360">⚡ Anteprima 360p</button>
+  <button id="btn-preview">▶ Anteprima 720p</button>
+  <button id="btn-render" class="ok">🎬 Render 1080p</button>
+</header>
+<main>
+  <div id="empty" class="panel" style="display:none">
+    <h2 style="margin-top:0">Benvenuto 👋</h2>
+    <p>Cartella dei progetti: <code id="wd"></code>. Scegli un progetto esistente, cambia cartella oppure crea un nuovo progetto scegliendo la cartella con foto e video: l'analisi AI preparerà la selezione, che potrai rifinire qui.</p>
+    <button onclick="openProjects()">📂 Scegli progetto…</button> <button class="pri" onclick="openNew()">＋ Nuovo Progetto</button>
+  </div>
+  <div id="proj" style="display:none">
+    <div class="panel">
+      <div class="row"><label class="l">📁 Media</label><input type="text" id="f-media" class="grow" readonly><span id="f-mwarn" class="badge warn" style="display:none" title="Scegli con Sfoglia… dove si trova questa cartella su questo PC, oppure configura le Radici media"></span><button onclick="browse('media','f-media')">Sfoglia…</button>
+        <label class="chk" title="Legge foto e video anche dentro le sottocartelle"><input type="checkbox" id="f-rec" checked>Includi sottocartelle</label>
+        <label class="chk" title="Non caricare le foto RAW (CR2, NEF, ARW, DNG…): di solito c'è già il JPEG"><input type="checkbox" id="f-noraw" checked>Escludi RAW</label></div>
+      <div class="row"><label class="l">🎵 MP3</label><input type="text" id="f-music" class="grow"><button onclick="browse('mp3','f-music')">Sfoglia…</button>
+        <span id="mp3info" class="badge">–</span><button id="btn-fit">⏱ Adatta foto MP3 (3-5s)</button></div>
+      <div class="row"><label class="l">🎬 Output</label><input type="text" id="f-output" class="grow"><button onclick="browse('output','f-output')">Sfoglia…</button>
+        <span id="outbadge" class="badge">–</span><button id="btn-openmp4" style="display:none">▶ Apri MP4</button></div>
+      <div class="row"><label class="l">Titolo</label><input type="text" id="f-title" class="grow"><label class="mute">Sottotitolo</label><input type="text" id="f-subtitle" class="grow"></div>
+      <div class="row"><label class="l">📍 Luoghi</label><select id="f-place" title="Dettaglio del luogo mostrato nel video (vale per anteprime e render)"><option value="localita">località: luogo • quartiere, città, paese</option><option value="quartiere">quartiere, città, paese</option><option value="citta">città, paese</option><option value="paese">solo paese</option></select><span id="place-ex" class="mute"></span></div>
+      <div class="row"><label class="l">Stima</label><span id="estimate" class="mute"></span></div>
+    </div>
+    <div class="panel">
+      <div class="filters" id="filters"></div>
+      <div class="row" style="margin-top:8px">
+        <input type="text" id="search" placeholder="🔍 Cerca per nome, luogo, nota…" class="grow">
+        <button id="bulk-in">✓ Includi visibili</button><button id="bulk-out">✕ Escludi visibili</button>
+        <label class="mute">Durata visibili</label><input type="number" id="bulk-dur" step="0.5" min="1" max="30" value="4"><button id="bulk-dur-btn">Applica</button>
+        <button id="btn-times" title="Correggi data/ora di una fotocamera con l'orologio sbagliato e riordina la timeline">🕒 Orari fotocamere</button>
+        <button id="btn-filter" title="Scegli quali media entrano nel video: periodo, giorni, fasce orarie, fotocamere, tipo, cartelle">⛔ Filtro media</button>
+      </div>
+    </div>
+    <div class="grid" id="grid"></div>
+  </div>
+</main>
+
+<div id="jobpanel">
+  <div class="row" style="margin:0">
+    <b id="jobtitle">Elaborazione</b><span id="jobstage" class="mute"></span>
+    <div class="pbar"><div id="jobbar"></div></div><span id="jobpct">0%</span><span id="jobeta" class="mute"></span>
+    <button id="btn-log">📜 Log</button><button id="btn-cancel" class="bad">Annulla</button><button id="btn-closejob">✕</button>
+  </div>
+  <div id="joblog"></div>
+  <div id="player"><video id="video" controls preload="metadata"></video>
+    <div class="row"><a id="dl" class="badge" href="#" download>⬇ Scarica MP4</a><span id="vidpath" class="mute"></span></div></div>
+</div>
+
+<div class="modal" id="m-new"><div class="box">
+  <h2>＋ Nuovo Progetto</h2>
+  <div class="row"><label class="l">Cartella progetto</label><input type="text" id="n-wd" class="grow" title="Dove salvare il file .json del progetto"><button onclick="browse('workdir','n-wd')">📁</button></div>
+  <div class="row"><label class="l">Nome file</label><input type="text" id="n-name" class="grow" placeholder="estate_2026.json"></div>
+  <div class="row"><label class="l">Cartella media</label><input type="text" id="n-media" class="grow"><button onclick="browse('media','n-media')">📁</button></div>
+  <div class="row"><label class="l"></label>
+    <label class="chk" title="Legge foto e video anche dentro le sottocartelle"><input type="checkbox" id="n-rec" checked>Includi sottocartelle</label>
+    <label class="chk" title="Non caricare le foto RAW (CR2, NEF, ARW, DNG…): di solito c'è già il JPEG"><input type="checkbox" id="n-noraw" checked>Escludi RAW</label>
+    <span class="mute" id="n-mcount"></span></div>
+  <div class="row"><label class="l">Cartella MP3</label><input type="text" id="n-music" class="grow"><button onclick="browse('mp3','n-music')">📁</button></div>
+  <div class="row"><label class="l">File output .mp4</label><input type="text" id="n-output" class="grow"><button onclick="browse('output','n-output')">📁</button><span id="n-outbadge" class="badge">–</span></div>
+  <div class="row"><label class="l">Titolo</label><input type="text" id="n-title" class="grow" placeholder="Estate 2026"></div>
+  <div class="row"><label class="l">Sottotitolo</label><input type="text" id="n-subtitle" class="grow" placeholder="(automatico dal periodo)"></div>
+  <div class="row"><label class="l">Foto (s)</label>min <input type="number" id="n-min" value="3" step="0.5" min="1"> max <input type="number" id="n-max" value="5" step="0.5" min="1">
+    <label class="mute" style="margin-left:12px">Max video (s)</label><input type="number" id="n-maxv" value="10" step="1" min="0"></div>
+  <div class="row" id="n-opts">
+    <label class="chk"><input type="checkbox" data-o="highlights" checked>Highlights video</label>
+    <label class="chk"><input type="checkbox" data-o="straighten" checked>Raddrizza orizzonte</label>
+    <label class="chk"><input type="checkbox" data-o="fix_anomalies" checked>Correggi teletrasporti</label>
+    <label class="chk"><input type="checkbox" data-o="keep_duplicates">Tieni duplicati</label>
+    <label class="chk"><input type="checkbox" data-o="map" checked>Mappe animate</label>
+    <label class="chk"><input type="checkbox" data-o="trim_silence" checked>Taglia silenzi MP3</label>
+    <label class="chk"><input type="checkbox" data-o="beat_sync" checked>Beat-sync</label>
+    <label class="chk"><input type="checkbox" data-o="chapters" checked>Capitoli MP4</label>
+    <label class="chk"><input type="checkbox" data-o="video_audio" checked>Audio dei video</label>
+    <label class="chk"><input type="checkbox" data-o="offline">Offline</label>
+    <label class="chk"><input type="checkbox" data-o="cpu">Solo CPU</label>
+    <label class="chk" title="Quando due file hanno lo stesso nome (es. IMG_1234), abbinali come stesso scatto solo se vengono dalla stessa cartella e dallo stesso dispositivo">Abbina per nome <select data-o="name_match"><option value="strict">prudente</option><option value="loose">sempre</option><option value="off">mai</option></select></label>
+    <label class="chk">Sfondo verticali <select data-o="vertical_bg"><option>blur</option><option>dark</option><option>black</option></select></label>
+    <label class="chk" title="Quanto dettaglio mostrare nella fascia del luogo durante il video">Dettaglio luoghi <select data-o="place_detail"><option value="localita">località (luogo, quartiere, città, paese)</option><option value="quartiere">quartiere, città, paese</option><option value="citta">città, paese</option><option value="paese">solo paese</option></select></label>
+  </div>
+  <div class="acts"><button onclick="closeModal('m-new')">Annulla</button><button class="pri" onclick="createProject()">Crea e analizza</button></div>
+</div></div>
+
+<div class="modal" id="m-browse"><div class="box">
+  <h2 id="b-title">Scegli cartella</h2>
+  <div class="shortcuts" id="b-short"></div>
+  <div class="row"><button id="b-up">⬆ Su</button><input type="text" id="b-path" class="grow"><button id="b-go">Vai</button><button id="b-mkbtn" title="Crea una nuova cartella qui dentro">📁＋ Nuova cartella</button></div>
+  <div class="row" id="b-mkrow" style="display:none"><label class="l">Nuova cartella</label><input type="text" id="b-mkname" class="grow" placeholder="nome della cartella"><button class="pri" id="b-mkok">Crea</button><button id="b-mkno">Annulla</button></div>
+  <div class="row mute" id="b-counts"></div>
+  <div class="row" id="b-mediaopts" style="display:none">
+    <label class="chk" title="Legge foto e video anche dentro le sottocartelle"><input type="checkbox" id="b-rec" checked>Includi sottocartelle</label>
+    <label class="chk" title="Non caricare le foto RAW (CR2, NEF, ARW, DNG…): se accanto c'è il JPEG dello stesso scatto il RAW viene comunque saltato"><input type="checkbox" id="b-noraw" checked>Escludi RAW</label>
+    <b id="b-will"></b></div>
+  <div class="blist" id="b-list"></div>
+  <div id="b-jsonwrap" style="display:none"><div class="row"><b>Progetti .json in questa cartella</b> <span class="mute">(clic per aprire)</span></div><div class="blist" id="b-json"></div></div>
+  <div id="b-mp4wrap" style="display:none"><div class="row"><b>MP4 già presenti</b></div><div class="blist" id="b-mp4"></div>
+    <div class="row"><label class="l">Nome file</label><input type="text" id="b-fname" class="grow" value="vacanze.mp4"></div></div>
+  <div class="acts"><button onclick="closeModal('m-browse')">Annulla</button><button class="pri" id="b-choose">Scegli questa cartella</button></div>
+</div></div>
+
+<div class="modal" id="m-proj"><div class="box">
+  <h2>📂 Scegli il progetto</h2>
+  <div class="row" id="wdbar"><label class="l">Cartella progetti</label><code id="p-wd" class="grow"></code><button id="p-chwd">📁 Cambia cartella…</button></div>
+  <div class="row" id="p-recent"></div>
+  <div class="row" id="p-legacy" style="background:#463812;border:1px solid #8c6d1d;border-radius:8px;padding:6px 10px;display:none"></div>
+  <div class="plist" id="p-list"></div>
+  <div class="acts"><button id="p-openfile">📄 Apri un file .json…</button><button id="p-roots" title="Dove si trovano foto, musica e video su questo PC">🗂 Radici media…</button><span class="sp" style="flex:1"></span><button onclick="closeModal('m-proj')">Chiudi</button><button class="pri" id="p-new">＋ Nuovo Progetto</button></div>
+</div></div>
+
+<div class="modal" id="m-roots"><div class="box" style="max-width:760px">
+  <h2>🗂 Radici media di questo PC</h2>
+  <p class="mute">Se usi l'app su più PC e foto, musica o video stanno in percorsi diversi, dai lo stesso <b>nome</b> alla stessa
+  cartella su ogni PC (es. <code>FOTO</code> = <code>/media/walter/HD/Foto</code> qui, <code>/mnt/nas/Foto</code> sull'altro).
+  I progetti salvano i percorsi rispetto a queste radici e si aprono su entrambi i PC senza modifiche.
+  Le foto e i video si ritrovano comunque dentro la cartella media del progetto: basta che la cartella media sia giusta.</p>
+  <div id="r-list"></div>
+  <div class="row"><button id="r-add">＋ Aggiungi radice</button></div>
+  <p class="mute" id="r-info"></p>
+  <div class="acts"><button onclick="closeModal('m-roots')">Annulla</button><button class="pri" id="r-save">Salva</button></div>
+</div></div>
+
+<div class="modal" id="m-over"><div class="box" style="max-width:520px">
+  <h2>⚠ Il file di output esiste già</h2>
+  <p id="o-text"></p>
+  <div class="acts"><button onclick="closeModal('m-over')">Annulla</button><button id="o-v2">Usa _v2.mp4</button><button class="bad" id="o-over">Sovrascrivi</button></div>
+</div></div>
+
+<div class="modal" id="m-time"><div class="box" style="max-width:720px">
+  <h2>🕒 Correggi l'orologio delle fotocamere</h2>
+  <p class="mute" style="margin-top:0">Se una fotocamera aveva data o ora sbagliata, scrivi di quanto spostare <b>tutti</b> i suoi file, ad esempio <code>+1h</code>, <code>-2h30m</code>, <code>+0:42</code> o <code>+1d</code> (vuoto = nessuna correzione). La timeline viene poi riordinata. I file originali non vengono toccati.
+  In alternativa apri una foto di quella fotocamera, scrivi l'ora giusta e premi «Tutta la fotocamera».</p>
+  <div id="t-devs"></div>
+  <div class="acts"><button onclick="closeModal('m-time')">Chiudi</button><button class="pri" id="t-devs-apply">Applica e riordina</button></div>
+</div></div>
+
+<div class="modal" id="m-filter"><div class="box" style="max-width:760px">
+  <h2>⛔ Filtro media: scegli cosa entra nel video</h2>
+  <p class="mute" style="margin-top:0">I media fuori filtro <b>non entrano nel video</b> ma restano nel progetto: puoi cambiare o togliere il filtro quando vuoi. Le date usano l'orario corretto (🕒). Un singolo file resta sempre forzabile nel video dalla sua scheda.</p>
+  <label><input type="checkbox" id="fl-on" checked> Filtro attivo</label>
+  <h3>📅 Periodo da includere</h3>
+  <div class="frow">Dal <input type="date" id="fl-from-d"><input type="time" id="fl-from-t" title="ora (facoltativa)"> al <input type="date" id="fl-to-d"><input type="time" id="fl-to-t" title="ora (facoltativa, inclusa)"><button id="fl-per-clear" title="Nessun limite di periodo">✕ tutto il periodo</button></div>
+  <h3>🗓 Giorni <span class="mute" style="font-weight:400">— clic per escludere / rimettere un giorno</span></h3>
+  <div class="chips" id="fl-days"></div>
+  <h3>⏰ Fasce orarie da escludere</h3>
+  <div id="fl-ranges"></div><button id="fl-addrange">＋ Aggiungi fascia</button>
+  <h3>📷 Fotocamere / telefoni</h3><div class="chips" id="fl-devs"></div>
+  <h3>🎞 Tipo</h3><div class="chips" id="fl-kinds"></div>
+  <div id="fl-folders-box"><h3>📁 Cartelle</h3><div class="chips" id="fl-folders"></div></div>
+  <div style="margin-top:12px"><label><input type="checkbox" id="fl-undated"> Escludi i media senza data</label></div>
+  <div style="margin-top:12px"><span class="badge" id="fl-sum"></span></div>
+  <div class="acts"><button onclick="closeModal('m-filter')">Annulla</button><button id="fl-clear">Rimuovi filtro</button><button class="pri" id="fl-apply">Applica</button></div>
+</div></div>
+
+<div class="modal" id="lightbox"><div class="box">
+  <div id="lb-view"><button class="lb-nav" id="lb-prev">‹</button><button class="lb-nav" id="lb-next">›</button><span class="spin" id="lb-spin">⏳</span></div>
+  <div id="lb-side">
+    <div class="row" style="justify-content:space-between;margin:0"><b id="lb-name"></b><button onclick="closeLB()">✕</button></div>
+    <div id="lb-status"></div>
+    <div class="mute" id="lb-info" style="font-size:12px"></div>
+    <div id="lb-time">
+      <div class="row"><b>🕒 Data e ora</b><span class="mute" id="t-pos" style="font-size:12px"></span></div>
+      <div class="row"><input type="datetime-local" step="1" id="t-dt" class="grow"></div>
+      <div class="row"><button id="t-one" title="Imposta questo orario solo per questo file">Solo questo file</button><button id="t-dev" class="pri" title="Sposta di quanto serve TUTTI i file della stessa fotocamera (orologio della fotocamera sbagliato)">Tutta la fotocamera</button></div>
+      <div class="row"><button id="t-prev" title="Sposta questo file prima del precedente nella timeline">⇠ Sposta prima</button><button id="t-next" title="Sposta questo file dopo il successivo nella timeline">Sposta dopo ⇢</button></div>
+      <div class="row"><button id="t-reset" style="display:none">↩ Annulla orario di questo file</button><button id="t-devreset" style="display:none"></button></div>
+      <div class="mute" id="t-note" style="font-size:12px"></div>
+    </div>
+    <div id="lb-map" style="display:none">
+      <div class="row"><b>🗺 Mappa</b><span class="mute" id="mp-kind" style="font-size:12px"></span></div>
+      <label class="mute" style="font-size:12px">Partenza</label><select id="mp-from" class="grow"></select>
+      <label class="mute" style="font-size:12px">Arrivo</label><select id="mp-to" class="grow"></select>
+      <div class="mute" style="font-size:12px">Stesso luogo in partenza e arrivo = mappa “siamo qui” senza percorso.</div>
+      <details id="mp-other"><summary class="mute" style="font-size:12px;cursor:pointer">➕ Un luogo che non è nelle foto</summary>
+        <div class="row"><input type="text" id="mp-oname" placeholder="Nome (es. Passo dello Stelvio)" class="grow"></div>
+        <div class="row"><input type="text" id="mp-ocoord" placeholder="Coordinate, es. 46.5286, 10.4533" class="grow"></div>
+        <div class="row"><button id="mp-oadd">Aggiungi ai luoghi</button></div>
+        <div class="mute" style="font-size:12px">Le coordinate si copiano da Google Maps (clic destro sul punto).</div>
+      </details>
+      <div class="row"><input type="text" id="mp-title" placeholder="Didascalia (vuoto = automatica)" class="grow"></div>
+      <div class="row"><button id="mp-del">🗑 Elimina questa mappa</button></div>
+    </div>
+    <div id="lb-edit">
+      <div class="row"><button id="e-rl">↺ Ruota -90°</button><button id="e-rr">↻ Ruota +90°</button></div>
+      <div class="row"><button id="e-auto">✨ Migliora (Auto)</button><button id="e-orig" title="Tieni premuto per confrontare">👁 Originale</button></div>
+      <label class="chk mute"><input type="checkbox" id="e-noauto"> Nessun ritocco automatico</label>
+      <div id="sliders"></div>
+      <div class="row"><button id="e-reset">🔄 Ripristina foto originale</button></div>
+      <div class="mute" style="font-size:12px">Doppio clic su un cursore per azzerarlo. Tastiera: ← → naviga, Spazio includi/escludi, Esc chiudi.</div>
+    </div>
+  </div>
+</div></div>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const S={name:null,data:null,filter:"all",search:"",dirty:false,saveTimer:null,job:{since:0,poll:null},lb:{idx:-1,list:[]},mp3total:0,info:{}};
+const SLIDERS=[["straighten_deg","📐 Raddrizza",-15,15,0.1,"°"],["adj_shadows","🌘 Ombre",-0.5,1.0,0.01,""],["adj_exposure","☀ Esposizione",-1,1,0.01,""],["adj_contrast","◐ Contrasto",-1,1,0.01,""],["adj_saturation","🌈 Saturazione",-1,1,0.01,""],["adj_temperature","🌡 Temperatura",-1,1,0.01,""]];
+const EDIT_KEYS=["rotate_deg","straighten_deg","adj_auto","adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature"];
+
+function toast(msg,ms=2600){const t=$("#toast");t.textContent=msg;t.style.display="block";clearTimeout(t._h);t._h=setTimeout(()=>t.style.display="none",ms);}
+async function api(path,opts){const r=await fetch(path,opts);const ct=r.headers.get("content-type")||"";const j=ct.includes("json")?await r.json():null;if(!r.ok||(j&&j.ok===false))throw new Error((j&&j.error)||("HTTP "+r.status));return j;}
+const post=(p,b)=>api(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});
+function openModal(id){const m=$("#"+id);if(m.parentNode&&m!==m.parentNode.lastElementChild)m.parentNode.appendChild(m);m.classList.add("show");}  // l'ultima aperta sta sopra
+function closeModal(id){$("#"+id).classList.remove("show");}
+const fmtT=s=>{s=Math.max(0,Math.round(s));const m=Math.floor(s/60),x=s%60;return m+":"+String(x).padStart(2,"0");};
+
+// ---------- progetti ----------
+function showEmpty(){$("#empty").style.display="block";$("#proj").style.display="none";S.name=null;S.data=null;setSaveState();}
+// select: nome del progetto da aprire; senza select resta aperto quello corrente (se e' ancora nella cartella)
+async function loadList(select){
+  const j=await api("/api/manifests");S.info.workdir=j.workdir;S.list=j;$("#wd").textContent=j.workdir;
+  const sel=$("#projsel");sel.innerHTML=`<option value="">— scegli progetto —</option>`;
+  j.manifests.forEach(m=>{const o=document.createElement("option");o.value=m.name;o.textContent=`${m.name} — ${m.included}/${m.entries}${m.output_exists?" 🎬":""}`;sel.appendChild(o);});
+  const want=select||S.name;
+  if(!want||!j.manifests.some(m=>m.name===want)){sel.value="";showEmpty();return j;}
+  sel.value=want;$("#empty").style.display="none";
+  if(want!==S.name||select)await openProject(want);
+  return j;
+}
+const fmtDate=t=>{try{return new Date(t*1000).toLocaleString("it-IT",{dateStyle:"medium",timeStyle:"short"});}catch(e){return"";}};
+async function openProjects(){
+  let j;try{j=await loadList();}catch(e){toast(e.message);return;}
+  $("#p-wd").textContent=j.workdir;
+  const lg=j.legacy||[];$("#p-legacy").style.display=lg.length?"flex":"none";
+  $("#p-legacy").innerHTML=lg.length?`<span class="grow">⚠ ${lg.length} progett${lg.length===1?"o è":"i sono"} ancora nella cartella del codice (<code>${esc(j.code_dir)}</code>): ${lg.map(esc).join(", ")}</span><button class="pri" id="p-migrate">Sposta qui</button>`:"";
+  if(lg.length)$("#p-migrate").onclick=migrateProjects;
+  const last=localStorage.getItem("ms_last");
+  $("#p-recent").innerHTML=(j.recent||[]).length>1?`<span class="mute">Recenti:</span> `+j.recent.slice(1).map(r=>`<button data-wd="${esc(r)}" title="${esc(r)}">📁 ${esc(r.split(/[\\/]/).filter(Boolean).pop()||r)}</button>`).join(" "):"";
+  document.querySelectorAll("#p-recent button[data-wd]").forEach(b=>b.onclick=()=>setWorkdir(b.dataset.wd));
+  $("#p-list").innerHTML=j.manifests.length?j.manifests.map(m=>`<div class="pitem${m.name===S.name?" cur":""}" data-n="${esc(m.name)}">
+      <div style="font-size:22px">${m.output_exists?"🎬":"🗂"}</div>
+      <div class="g"><div class="t">${esc(m.title||m.name)} <span class="mute" style="font-weight:400">${esc(m.name)}</span>${m.name===last&&m.name!==S.name?' <span class="badge">ultimo aperto</span>':""}</div>
+      <div class="m">📁 ${esc(m.media_dir||"(nessuna cartella media)")}</div>
+      <div class="m">${m.included}/${m.entries} nel video • modificato ${esc(fmtDate(m.mtime))}</div></div>
+      <button class="pri">Apri</button></div>`).join("")
+    :`<div class="mute" style="padding:12px">Nessun progetto in questa cartella. Cambia cartella oppure crea un nuovo progetto.</div>`;
+  document.querySelectorAll("#p-list .pitem").forEach(d=>d.onclick=async()=>{closeModal("m-proj");await loadList(d.dataset.n);});
+  openModal("m-proj");
+}
+async function setWorkdir(path,create){
+  try{if(S.dirty&&S.name)await save();const r=await post("/api/workdir",{path,create:!!create});S.name=null;S.data=null;S.dirty=false;
+    toast("Cartella progetti: "+r.workdir);await openProjects();}catch(e){toast(e.message,4000);}
+}
+async function openProjectFile(path){
+  try{if(S.dirty&&S.name)await save();const r=await post("/api/open-project",{path});S.name=null;closeModal("m-browse");closeModal("m-proj");await loadList(r.name);}
+  catch(e){toast(e.message,4000);}
+}
+$("#btn-projects").onclick=openProjects;
+$("#p-chwd").onclick=()=>browse("workdir",null);
+$("#p-openfile").onclick=()=>browse("project",null);
+$("#p-new").onclick=()=>{closeModal("m-proj");openNew();};
+$("#p-roots").onclick=openRoots;
+async function migrateProjects(){
+  try{const r=await post("/api/migrate",{});toast(`Spostati ${r.moved.length} progetti${r.outputs.length?` e ${r.outputs.length} file video`:""} in ${r.dst}`+(r.errors.length?" — errori: "+r.errors.join("; "):""),6000);await openProjects();}
+  catch(e){toast(e.message,5000);}
+}
+function rootRow(r){return `<div class="row rrow"><input type="text" class="r-name" style="width:130px" placeholder="NOME" value="${esc(r.name||"")}"><input type="text" class="r-path grow" placeholder="/percorso/assoluto" value="${esc(r.path||"")}">${r.path?(r.exists?'<span class="badge ok">✓</span>':'<span class="badge warn" title="Cartella non trovata su questo PC">✗</span>'):""}<button class="r-del" title="Rimuovi">🗑</button></div>`;}
+function bindRootRows(){document.querySelectorAll("#r-list .r-del").forEach(b=>b.onclick=()=>b.closest(".rrow").remove());}
+async function openRoots(){
+  try{const j=await api("/api/media-roots");$("#r-list").innerHTML=(j.roots.length?j.roots:[{}]).map(rootRow).join("");bindRootRows();
+    $("#r-info").innerHTML=`Cartella dati (progetti): <code>${esc(j.data_dir)}</code> • cartella del codice: <code>${esc(j.code_dir)}</code>`;openModal("m-roots");}
+  catch(e){toast(e.message);}
+}
+$("#r-add").onclick=()=>{$("#r-list").insertAdjacentHTML("beforeend",rootRow({}));bindRootRows();};
+$("#r-save").onclick=async()=>{
+  const roots=[...document.querySelectorAll("#r-list .rrow")].map(d=>({name:d.querySelector(".r-name").value.trim(),path:d.querySelector(".r-path").value.trim()}));
+  try{if(S.dirty&&S.name)await save();await post("/api/media-roots",{roots});closeModal("m-roots");toast("Radici media salvate");if(S.name)await openProject(S.name);}catch(e){toast(e.message,5000);}
+};
+async function openProject(name){
+  if(S.dirty&&S.name)await save();
+  const r=await fetch("/api/manifest?name="+encodeURIComponent(name));if(!r.ok){toast("Progetto non leggibile");return;}
+  S.data=await r.json();S.name=name;S.dirty=false;try{localStorage.setItem("ms_last",name);}catch(e){}
+  S.data.entries=S.data.entries||[];S.data.options=S.data.options||{};
+  $("#proj").style.display="block";
+  $("#f-media").value=S.data.media_dir||"";$("#f-music").value=S.data.music_dir||"";$("#f-output").value=S.data.output||"";
+  const L=S.data._local||{};const mw=$("#f-mwarn");
+  if(S.data.media_dir&&L.media_dir_exists===false){mw.textContent="⚠ non trovata su questo PC";mw.style.display="";}
+  else if(L.missing){mw.textContent=`⚠ ${L.missing}/${L.media} file non trovati`;mw.style.display="";}
+  else mw.style.display="none";
+  $("#f-title").value=S.data.title||"";$("#f-subtitle").value=S.data.subtitle||"";
+  $("#f-place").value=opt("place_detail","localita");placeExample();
+  $("#f-rec").checked=opt("recursive",true)!==false;$("#f-noraw").checked=!opt("include_raw",false);
+  $("#btn-fit").textContent=`⏱ Adatta foto MP3 (${opt("min_photo_dur",3)}-${opt("max_photo_dur",5)}s)`;
+  render();checkOutput();mp3Duration();setSaveState();
+}
+const opt=(k,d)=>{const v=S.data&&S.data.options?S.data.options[k]:undefined;return v===undefined||v===null||v===""?d:v;};
+function markDirty(){S.dirty=true;setSaveState();clearTimeout(S.saveTimer);S.saveTimer=setTimeout(save,1200);}
+function setSaveState(){$("#savestate").textContent=S.dirty?"● modifiche non salvate":(S.name?"✓ salvato":"");}
+async function save(){
+  if(!S.name||!S.data)return;clearTimeout(S.saveTimer);
+  S.data.title=$("#f-title").value;S.data.subtitle=$("#f-subtitle").value;S.data.music_dir=$("#f-music").value.trim();S.data.output=$("#f-output").value.trim();
+  try{await post("/api/manifest",{name:S.name,data:S.data});S.dirty=false;setSaveState();}catch(e){toast("Errore salvataggio: "+e.message);}
+}
+["f-title","f-subtitle"].forEach(id=>$("#"+id).addEventListener("input",markDirty));
+function placeLabel(e,d){const loc=e.location_name||"";if(!d||d==="localita"||e.kind==="map"||(e.user_edits||[]).includes("location_name")||loc.startsWith("In navigazione")||!e.city_name)return loc;
+  const same=(a,b)=>a&&b&&a.trim().toLowerCase()===b.trim().toLowerCase();const c=e.city_name,p=e.country||"";if(d==="paese")return p||c;
+  const parts=(d==="quartiere"&&e.district&&!same(e.district,c))?[e.district]:[];parts.push(c);if(p&&!same(p,c))parts.push(p);return parts.join(", ");}
+function placeExample(){const e=(S.data.entries||[]).find(x=>x.kind!=="map"&&x.city_name&&(x.location_name||"").includes(" • "))||(S.data.entries||[]).find(x=>x.kind!=="map"&&x.city_name);$("#place-ex").textContent=e?"es. "+placeLabel(e,$("#f-place").value):"";}
+$("#f-place").addEventListener("change",()=>{S.data.options=S.data.options||{};S.data.options.place_detail=$("#f-place").value;placeExample();markDirty();});
+$("#f-music").addEventListener("change",()=>{markDirty();mp3Duration();});
+$("#f-output").addEventListener("input",()=>{markDirty();clearTimeout(S._oc);S._oc=setTimeout(checkOutput,350);});
+$("#projsel").addEventListener("change",e=>{if(e.target.value)loadList(e.target.value);else openProjects();});
+$("#btn-save").onclick=save;
+
+// ---------- output / mp3 ----------
+async function checkOutput(inputId="f-output",badgeId="outbadge",btnId="btn-openmp4"){
+  const v=$("#"+inputId).value.trim();const b=$("#"+badgeId);const btn=btnId?$("#"+btnId):null;
+  if(!v){b.textContent="–";b.className="badge";if(btn)btn.style.display="none";return null;}
+  try{const j=await api("/api/check-output?path="+encodeURIComponent(v));
+    if(j.exists){b.textContent=`⚠ Esiste già (${j.size_mb} MB)`;b.className="badge warn";if(btn){btn.style.display="";btn.onclick=()=>showVideo(j.path);}}
+    else{b.textContent="✓ Nuovo file";b.className="badge ok";if(btn)btn.style.display="none";}
+    return j;}catch(e){b.textContent="?";return null;}
+}
+async function mp3Duration(){
+  const d=$("#f-music").value.trim();const b=$("#mp3info");
+  if(!d){b.textContent="nessun MP3";S.mp3total=0;estimate();return;}
+  b.textContent="⏳";
+  try{const j=await api("/api/mp3-duration?dir="+encodeURIComponent(d));S.mp3total=j.total;b.textContent=`${j.count} MP3 • ${fmtT(j.total)}`;b.title=j.files.map(f=>f.name+" "+fmtT(f.duration)).join("\n");}
+  catch(e){b.textContent="errore";S.mp3total=0;}
+  estimate();
+}
+function timelineDur(){
+  const inc=S.data.entries.filter(inVideo);const durs=[4,...inc.map(e=>+e.duration||(e.kind==="map"?4:4)),4];
+  let tot=0;durs.forEach((d,i)=>{tot+=d;if(i>0)tot-=Math.min(0.8,0.4*durs[i-1],0.4*d);});return tot;
+}
+function estimate(){
+  if(!S.data)return;const t=timelineDur();const inc=S.data.entries.filter(inVideo);
+  const np=inc.filter(e=>e.kind==="photo").length,nv=inc.filter(e=>e.kind==="video").length,nm=inc.filter(e=>e.kind==="map").length;
+  let s=`Video ≈ ${fmtT(t)} • ${np} foto, ${nv} video, ${nm} mappe`;
+  if(S.mp3total>0){const d=t-S.mp3total;s+=` • musica ${fmtT(S.mp3total)} (${d>=0?"+":"−"}${fmtT(Math.abs(d))})`;}
+  $("#estimate").textContent=s;
+}
+$("#btn-fit").onclick=()=>{
+  if(!S.mp3total){toast("Imposta prima una cartella MP3 valida");return;}
+  const mn=+opt("min_photo_dur",3),mx=+opt("max_photo_dur",5);
+  const inc=S.data.entries.filter(inVideo),ph=inc.filter(e=>e.kind==="photo");if(!ph.length)return;
+  const other=inc.filter(e=>e.kind!=="photo");const fixed=8+other.reduce((a,e)=>a+(+e.duration||4),0);
+  const nseg=inc.length+2;let per=(S.mp3total-fixed+(nseg-1)*0.8)/ph.length;
+  const clamped=Math.min(mx,Math.max(mn,per));
+  ph.forEach(e=>{e.duration=Math.round(clamped*100)/100;addEdit(e,"duration");});
+  markDirty();render();
+  toast(per<mn?`Troppe foto: ${clamped}s ciascuna, il video supera la musica. Escludi qualche foto.`:(per>mx?`Poche foto: ${clamped}s ciascuna, la musica sfumerà alla fine.`:`Foto a ${clamped.toFixed(2)}s: durata allineata agli MP3.`),4500);
+};
+
+// ---------- griglia ----------
+const isEdited=e=>e.rotate_deg||Math.abs(e.straighten_deg-(e.auto_tilt_deg||0))>0.01||e.adj_auto===true||e.adj_auto===false||["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature"].some(k=>Math.abs(+e[k]||0)>0.001)||(e.user_edits||[]).length>0;
+function placeHtml(e){if(!e.city_name)return"";const t=(e.district?e.district+", ":"")+e.city_name;
+  if(e.location_source==="dedotto_tempo")return `<span title="Luogo dedotto da un altro media vicino nel tempo (questo file non ha GPS)">≈ ${esc(t)}</span>`;
+  return `<span title="${esc([e.subdivision,e.device,e.gps_accuracy_m?("precisione GPS ±"+Math.round(e.gps_accuracy_m)+" m"):""].filter(Boolean).join(" • "))}">${esc(t)}</span>`;}
+const FILTERS=[["all","Tutti",e=>true],["in","Nel video",e=>inVideo(e)],["out","Escluse",e=>!inVideo(e)],["flt","Fuori filtro",e=>!!filterReason(e)],["smile","Sorrisi",e=>e.smile_score>=0.5],["animal","Animali",e=>e.animal_prob>=0.4],["mod","Modificate",isEdited],["video","Video",e=>e.kind==="video"],["map","Mappe",e=>e.kind==="map"],["note","Note",e=>!!(e.note||"").trim()],["time","Orario corretto",e=>timeCorrected(e)]];
+function visible(){
+  const f=FILTERS.find(x=>x[0]===S.filter)[2];const q=S.search.toLowerCase();
+  return S.data.entries.filter(e=>f(e)&&(!q||[e.rel_path,e.location_name,e.note,e.ai_note,e.city_name].join(" ").toLowerCase().includes(q)));
+}
+function renderFilters(){
+  updFilterBtn();
+  $("#filters").innerHTML=FILTERS.filter(([k])=>k!=="flt"||filterActive(S.data.media_filter)||S.filter==="flt").map(([k,l,f])=>`<button data-f="${k}" class="${S.filter===k?"on":""}">${l}<span class="cnt">${S.data.entries.filter(f).length}</span></button>`).join("");
+  document.querySelectorAll("#filters button").forEach(b=>b.onclick=()=>{S.filter=b.dataset.f;render();});
+}
+function editQuery(e,orig){
+  if(orig)return "&orig=1";const p=new URLSearchParams();
+  EDIT_KEYS.forEach(k=>p.set(k,k==="adj_auto"?String(e.adj_auto):String(e[k]??0)));p.set("is_v1",e.is_v1?"1":"0");return "&"+p.toString();
+}
+const thumbUrl=(e,size,orig)=>"/api/thumb?path="+encodeURIComponent(e.path)+"&size="+size+(e.kind==="photo"?editQuery(e,orig):"&t="+((+e.video_start||0)+0.5).toFixed(1));
+function noteHtml(e){
+  const parts=[];if(e.note)parts.push(e.note);if(e.ai_note&&!(e.note||"").includes(e.ai_note))parts.push(e.ai_note);
+  const forced=(e.note||"").startsWith("✓ Forzata");const why=e.include?filterReason(e):"";
+  return `<div class="note ${forced?"forced":""}">${why?`<span class="flt">⛔ ${esc(why)}</span>${parts.length?" • ":""}`:""}${esc(parts.join(" • "))}</div>`;
+}
+function cardHtml(e,i){
+  const tags=[];if(e.kind==="video")tags.push(`🎬 ${(+e.duration||0).toFixed(1)}s`);if(e.kind==="map")tags.push(e.map_manual?"🗺 mappa (tua)":"🗺 mappa");
+  if(e.smile_score>=0.5)tags.push(`😊 ${e.smile_score.toFixed(2)}`);if(e.animal_prob>=0.4)tags.push(`🐾 ${e.animal_prob.toFixed(2)}`);
+  if(e.face_count)tags.push(`👤${e.face_count}`);if(e.is_v1)tags.push("v1");if(isEdited(e)&&e.kind==="photo")tags.push("✎");
+  const why=filterReason(e);
+  const bar=why&&e.include?`<div class="bar flt" title="Fuori filtro: ${esc(why)}">⛔ FUORI FILTRO <button data-act="toggle" title="Mettilo nel video anche se il filtro lo esclude">+ Forza</button></div>`
+    :e.include?`<div class="bar in">✓ NEL VIDEO${e.filter_override&&filterActive(S.data.media_filter)?" (forzata)":""} <button data-act="toggle">Escludi</button></div>`:`<div class="bar out">✕ ESCLUSA <button data-act="toggle">+ Forza nel video</button></div>`;
+  const th=e.kind==="map"?`<div class="mapth" style="position:relative"><div style="font-size:28px">🗺</div><div>${esc(e.location_name)}</div><div class="mute">${esc(Math.round(e.distance_km||0).toLocaleString("it-IT"))} km</div>${mapPreviewUrl(e)?`<img class="mapimg" loading="lazy" src="${mapPreviewUrl(e,480)}" alt="" onerror="this.remove()">`:""}</div>`:`<img loading="lazy" src="${thumbUrl(e,360)}" alt="">`;
+  return `<div class="card ${inVideo(e)?"":"excl"}" data-i="${i}">${bar}<div class="th" data-act="open">${th}<div class="tags">${tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div></div>
+  <div class="body"><div class="name" title="${esc(e.path)}">${esc(e.rel_path||e.location_name)} ${e.timestamp?"• "+(timeCorrected(e)?`<span title="Orario corretto (originale: ${esc((e.timestamp_orig||"").replace("T"," "))})">🕒 </span>`:"")+esc(e.timestamp.replace("T"," ").slice(0,16)):""}</div>
+  <input type="text" class="loc" data-act="loc" value="${esc(e.location_name)}" placeholder="📍 Località">
+  <div class="meta">⏱ <input type="number" step="0.5" min="0.5" max="60" data-act="dur" value="${(+e.duration||0).toFixed(2)}"> s <button class="addmap" data-act="addmap" title="Inserisci una mappa subito dopo questo elemento (tra questo e il successivo)">🗺＋</button><span style="flex:1"></span>${placeHtml(e)}</div>${noteHtml(e)}</div></div>`;
+}
+function render(){
+  if(!S.data)return;syncFilterCache();renderFilters();estimate();
+  const vis=visible();const idx=new Map(S.data.entries.map((e,i)=>[e,i]));
+  $("#grid").innerHTML=vis.map(e=>cardHtml(e,idx.get(e))).join("")||`<div class="mute">Nessun elemento per questo filtro.</div>`;
+}
+function addEdit(e,f){e.user_edits=e.user_edits||[];if(!e.user_edits.includes(f))e.user_edits.push(f);}
+function setInclude(e,inc,override=true){
+  const why=filterReason(e);
+  if(inc&&e.include&&why&&override){e.filter_override=true;addEdit(e,"filter_override");addEdit(e,"note");e.note=`✓ Forzata nel video (fuori filtro: ${why})`;return;}
+  if(!inc&&e.filter_override){e.filter_override=false;addEdit(e,"filter_override");}
+  if(e.include===inc)return;e.include=inc;addEdit(e,"include");addEdit(e,"note");
+  if(inc){const before=e.ai_note||"esclusa";e.note=`✓ Forzata nel video (prima: ${before})`;if(override&&filterReason(e)){e.filter_override=true;addEdit(e,"filter_override");}}
+  else{e.note="✕ Esclusa dall'utente";}
+}
+$("#grid").addEventListener("click",ev=>{
+  const card=ev.target.closest(".card");if(!card)return;const e=S.data.entries[+card.dataset.i];const act=ev.target.closest("[data-act]");if(!act)return;
+  if(act.dataset.act==="toggle"){setInclude(e,!inVideo(e));markDirty();render();}
+  else if(act.dataset.act==="open"){openLB(e);}
+  else if(act.dataset.act==="addmap"){insertMapAfter(e);}
+});
+$("#grid").addEventListener("change",ev=>{
+  const card=ev.target.closest(".card");if(!card)return;const e=S.data.entries[+card.dataset.i];
+  if(ev.target.dataset.act==="loc"){e.location_name=ev.target.value;addEdit(e,"location_name");markDirty();}
+  if(ev.target.dataset.act==="dur"){const v=Math.max(0.5,Math.min(60,+ev.target.value||0));e.duration=v;addEdit(e,"duration");markDirty();estimate();}
+});
+$("#search").addEventListener("input",ev=>{S.search=ev.target.value;clearTimeout(S._st);S._st=setTimeout(render,180);});
+$("#bulk-in").onclick=()=>{const ov=S.filter==="flt";visible().forEach(e=>setInclude(e,true,ov));markDirty();render();
+  if(!ov&&visible().some(e=>filterReason(e)))toast("I media fuori filtro restano fuori: per forzarli usa la vista «Fuori filtro» o cambia il filtro.",4500);};
+$("#bulk-out").onclick=()=>{visible().forEach(e=>setInclude(e,false));markDirty();render();};
+$("#bulk-dur-btn").onclick=()=>{const v=+$("#bulk-dur").value;if(!(v>0))return;visible().filter(e=>e.kind!=="video").forEach(e=>{e.duration=v;addEdit(e,"duration");});markDirty();render();};
+
+// ---------- mappe inserite dall'utente ----------
+const hasLL=e=>e&&e.kind!=="map"&&e.lat!=null&&e.lon!=null&&isFinite(+e.lat)&&isFinite(+e.lon);
+function haversineKm(a,b){const R=6371,r=Math.PI/180,dl=(b.lat-a.lat)*r,dn=(b.lon-a.lon)*r;
+  const h=Math.sin(dl/2)**2+Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin(dn/2)**2;return 2*R*Math.asin(Math.min(1,Math.sqrt(h)));}
+function placeKey(e){return (e.city_name||e.location_name||"").trim();}
+function tripPlaces(){
+  // luoghi del viaggio (per citta'), in ordine di apparizione, con coordinate medie + luoghi aggiunti a mano
+  const m=new Map();
+  S.data.entries.forEach(e=>{if(!hasLL(e))return;const k=placeKey(e);if(!k)return;
+    if(!m.has(k))m.set(k,{name:k,country:e.country||"",lat:0,lon:0,n:0});const p=m.get(k);p.lat+=+e.lat;p.lon+=+e.lon;p.n++;});
+  const out=[...m.values()].map(p=>({name:p.name,country:p.country,lat:+(p.lat/p.n).toFixed(5),lon:+(p.lon/p.n).toFixed(5)}));
+  (S.data.custom_places||[]).forEach(p=>{if(!out.some(o=>o.name===p.name))out.push(p);});
+  S.data.entries.forEach(e=>{if(e.kind==="map")[e.map_from,e.map_to].forEach(p=>{if(p&&p.name&&!out.some(o=>o.name===p.name))out.push(p);});});
+  return out;
+}
+function placeNear(i,dir){
+  // luogo dell'elemento i, o del piu' vicino con coordinate nella direzione dir (-1 indietro, +1 avanti)
+  const L=S.data.entries;const pl=tripPlaces();
+  for(let k=0;k<2;k++){const d=k?-dir:dir;for(let j=i;j>=0&&j<L.length;j+=d){const e=L[j];if(hasLL(e)&&placeKey(e)){const p=pl.find(x=>x.name===placeKey(e));if(p)return p;}}}
+  return pl[0]||null;
+}
+function mapLabel(a,b){return !a||!b||a.name===b.name?((a||b||{}).name||"Mappa"):`${a.name} → ${b.name}`;}
+function setMapEnds(m,a,b){
+  m.map_from=a?{name:a.name,lat:a.lat,lon:a.lon,country:a.country||""}:null;m.map_to=b?{name:b.name,lat:b.lat,lon:b.lon,country:b.country||""}:null;
+  m.distance_km=a&&b?Math.round(haversineKm(a,b)*10)/10:0;
+  if(!(m.user_edits||[]).includes("location_name"))m.location_name=mapLabel(a,b);
+  m.city_name=(b||a||{}).name||"";m.country=(b||a||{}).country||"";
+}
+function insertMapAfter(e){
+  if(!S.data.entries.some(hasLL)){toast("Nessuna foto o video con posizione GPS: aggiungi prima un luogo dal pannello della mappa.",5000);}
+  const L=S.data.entries;const i=L.indexOf(e);let j=i+1;while(j<L.length&&L[j].kind==="map")j++;
+  const next=L[j]||null;
+  const m={id:"mapu_"+Date.now().toString(36)+Math.random().toString(36).slice(2,6),kind:"map",path:"",rel_path:"",include:true,
+    duration:4,map_manual:true,timestamp:(next&&next.timestamp)||e.timestamp||null,note:"",ai_note:"Mappa inserita a mano",user_edits:[]};
+  const a=e.kind==="map"?(e.map_to||placeNear(i,-1)):placeNear(i,-1);const b=next?placeNear(j,1):a;
+  setMapEnds(m,a,b);L.splice(i+1,0,m);markDirty();
+  if(S.filter!=="all"&&S.filter!=="in"&&S.filter!=="map")S.filter="all";
+  render();openLB(m);toast("Mappa inserita: scegli partenza e arrivo nel pannello a destra.",4000);
+}
+function mapPreviewUrl(m,w){
+  const a=m.map_from||m.map_to,b=m.map_to||m.map_from;if(!a||!b||a.lat==null||b.lat==null)return "";
+  const p=new URLSearchParams({fn:a.name||"",fa:a.lat,fo:a.lon,tn:b.name||"",ta:b.lat,to:b.lon,title:(m.user_edits||[]).includes("location_name")?(m.location_name||""):"",w:w||640});
+  return "/api/map-preview?"+p.toString();
+}
+function showMapPreview(m){
+  const d=$("#lb-view .mapth");if(!d)return;const u=mapPreviewUrl(m,1280);if(!u)return;
+  const img=document.createElement("img");img.className="mapimg";img.onload=()=>{d.innerHTML="";d.appendChild(img);d.style.padding="0";};img.src=u;
+}
+function syncMapPanel(m){
+  const pl=tripPlaces();const opt=(sel)=>pl.map(p=>`<option value="${esc(p.name)}"${sel&&sel.name===p.name?" selected":""}>${esc(p.name)}${p.country&&p.country!==p.name?" ("+esc(p.country)+")":""}</option>`).join("");
+  $("#mp-from").innerHTML=opt(m.map_from);$("#mp-to").innerHTML=opt(m.map_to);
+  $("#mp-title").value=(m.user_edits||[]).includes("location_name")?(m.location_name||""):"";
+  $("#mp-kind").textContent=m.map_manual?"inserita da te":"automatica tra due tappe";
+  $("#mp-del").textContent=m.map_manual?"🗑 Elimina questa mappa":"✕ Togli dal video (le mappe automatiche si escludono)";
+}
+function mapChanged(m){markDirty();showLB();}
+$("#mp-from").onchange=()=>{const m=curLB();if(!m||m.kind!=="map")return;const pl=tripPlaces();setMapEnds(m,pl.find(p=>p.name===$("#mp-from").value),pl.find(p=>p.name===$("#mp-to").value)||m.map_to);addEdit(m,"map_from");addEdit(m,"map_to");addEdit(m,"distance_km");mapChanged(m);};
+$("#mp-to").onchange=()=>{const m=curLB();if(!m||m.kind!=="map")return;const pl=tripPlaces();setMapEnds(m,pl.find(p=>p.name===$("#mp-from").value)||m.map_from,pl.find(p=>p.name===$("#mp-to").value));addEdit(m,"map_from");addEdit(m,"map_to");addEdit(m,"distance_km");mapChanged(m);};
+$("#mp-title").onchange=()=>{const m=curLB();if(!m||m.kind!=="map")return;const v=$("#mp-title").value.trim();
+  if(v){m.location_name=v;addEdit(m,"location_name");}else{m.user_edits=(m.user_edits||[]).filter(f=>f!=="location_name");m.location_name=mapLabel(m.map_from,m.map_to);}mapChanged(m);};
+$("#mp-oadd").onclick=()=>{
+  const name=$("#mp-oname").value.trim();const mm=$("#mp-ocoord").value.trim().match(/^(-?\d+(?:[.,]\d+)?)\s*[,; ]\s*(-?\d+(?:[.,]\d+)?)$/);
+  if(!name||!mm){toast("Scrivi un nome e le coordinate come “46.5286, 10.4533”.");return;}
+  const lat=+mm[1].replace(",","."),lon=+mm[2].replace(",",".");if(Math.abs(lat)>90||Math.abs(lon)>180){toast("Coordinate fuori scala.");return;}
+  S.data.custom_places=(S.data.custom_places||[]).filter(p=>p.name!==name);S.data.custom_places.push({name,lat,lon,country:""});
+  $("#mp-oname").value="";$("#mp-ocoord").value="";$("#mp-other").open=false;markDirty();const m=curLB();if(m&&m.kind==="map")syncMapPanel(m);
+  toast(`“${name}” aggiunto: ora puoi sceglierlo come partenza o arrivo.`);
+};
+$("#mp-del").onclick=()=>{
+  const m=curLB();if(!m||m.kind!=="map")return;
+  if(!m.map_manual){setInclude(m,false);markDirty();syncLB();return;}
+  S.data.entries=S.data.entries.filter(x=>x!==m);markDirty();closeLB();toast("Mappa eliminata.");
+};
+
+// ---------- lightbox + editor ----------
+function buildSliders(){
+  $("#sliders").innerHTML=SLIDERS.map(([k,l,mn,mx,st,u])=>`<div class="sl"><div class="h"><span>${l}</span><span id="v-${k}"></span></div><input type="range" id="s-${k}" min="${mn}" max="${mx}" step="${st}" data-k="${k}"></div>`).join("");
+  SLIDERS.forEach(([k,,,,,u])=>{const s=$("#s-"+k);
+    s.addEventListener("input",()=>{const e=curLB();if(!e)return;e[k]=+s.value;addEdit(e,k);$("#v-"+k).textContent=(+s.value).toFixed(k==="straighten_deg"?1:2)+u;lbPreviewSoon();markDirty();});
+    s.addEventListener("dblclick",()=>{const e=curLB();if(!e)return;e[k]=0;addEdit(e,k);syncLB();lbPreviewSoon();markDirty();});});
+}
+const curLB=()=>S.lb.list[S.lb.idx];
+function openLB(e){S.lb.list=visible();S.lb.idx=S.lb.list.indexOf(e);if(S.lb.idx<0){S.lb.list=[e];S.lb.idx=0;}openModal("lightbox");showLB();}
+function closeLB(){closeModal("lightbox");const v=$("#lb-view video");if(v)v.pause();render();}
+function showLB(){
+  const e=curLB();if(!e)return;const view=$("#lb-view");view.querySelectorAll("img,video,.mapth").forEach(n=>n.remove());
+  if(e.kind==="photo"){const img=document.createElement("img");img.id="lb-img";img.src=thumbUrl(e,1600);img.onload=()=>$("#lb-spin").style.display="none";view.prepend(img);$("#lb-spin").style.display="block";}
+  else if(e.kind==="video"){const v=document.createElement("video");v.controls=true;v.autoplay=true;v.src="/api/video?path="+encodeURIComponent(e.path)+"#t="+(+e.video_start||0);view.prepend(v);}
+  else{const d=document.createElement("div");d.className="mapth";d.style.minHeight="50vh";d.innerHTML=`<div style="font-size:48px">🗺</div><div>${esc(e.location_name)}</div><div>${Math.round(e.distance_km||0).toLocaleString("it-IT")} km</div>`;view.prepend(d);showMapPreview(e);}
+  $("#lb-map").style.display=e.kind==="map"?"flex":"none";if(e.kind==="map")syncMapPanel(e);
+  $("#lb-edit").style.display=e.kind==="photo"?"block":"none";$("#lb-time").style.display=e.kind==="map"?"none":"flex";syncLB();
+}
+function syncLB(){
+  const e=curLB();if(!e)return;syncFilterCache();$("#lb-name").textContent=(e.rel_path||e.location_name)+`  (${S.lb.idx+1}/${S.lb.list.length})`;
+  const why=filterReason(e);
+  $("#lb-status").innerHTML=why&&e.include?`<span class="badge warn" title="${esc(why)}">⛔ FUORI FILTRO: ${esc(why)}</span>`:e.include?`<span class="badge ok">✓ NEL VIDEO</span>`:`<span class="badge warn">✕ ESCLUSA</span>`;
+  $("#lb-info").innerHTML=esc([e.location_name,e.timestamp&&e.timestamp.replace("T"," "),e.kind!=="map"?"📷 "+(e.device||e._dev||"fotocamera: …"):"",e.kind==="photo"?`qualità ${(+e.quality_score||0).toFixed(2)} • nitidezza ${(+e.sharpness||0).toFixed(2)} • esposizione ${(+e.exposure||0).toFixed(2)}`:"",e.face_count?`volti ${e.face_count} • sorriso ${(+e.smile_score).toFixed(2)}`:"",e.animal_prob>=0.2?`animale ${(+e.animal_prob).toFixed(2)}`:"",e.auto_tilt_deg?`inclinazione stimata ${(+e.auto_tilt_deg).toFixed(1)}°`:"",e.ai_note,e.note].filter(Boolean).join("\n")).replace(/\n/g,"<br>");
+  if(e.kind!=="map"&&!e.device&&e._dev===undefined){e._dev="";api("/api/camera?path="+encodeURIComponent(e.path)).then(j=>{e._dev=j.device||"fotocamera sconosciuta";if(curLB()===e)syncLB();}).catch(()=>{e._dev="fotocamera sconosciuta";});}
+  syncTime(e);
+  if(e.kind!=="photo")return;
+  SLIDERS.forEach(([k,,,,,u])=>{$("#s-"+k).value=+e[k]||0;$("#v-"+k).textContent=(+e[k]||0).toFixed(k==="straighten_deg"?1:2)+u;});
+  $("#e-auto").classList.toggle("pri",e.adj_auto===true);$("#e-noauto").checked=e.adj_auto===false;
+}
+function lbPreviewSoon(){clearTimeout(S._lp);S._lp=setTimeout(()=>{const e=curLB();const img=$("#lb-img");if(!e||!img)return;$("#lb-spin").style.display="block";img.src=thumbUrl(e,1600);},140);}
+function lbEdit(fn){const e=curLB();if(!e||e.kind!=="photo")return;fn(e);syncLB();lbPreviewSoon();markDirty();}
+$("#e-rl").onclick=()=>lbEdit(e=>{e.rotate_deg=((+e.rotate_deg||0)+270)%360;addEdit(e,"rotate_deg");});
+$("#e-rr").onclick=()=>lbEdit(e=>{e.rotate_deg=((+e.rotate_deg||0)+90)%360;addEdit(e,"rotate_deg");});
+$("#e-auto").onclick=()=>lbEdit(e=>{e.adj_auto=e.adj_auto===true?null:true;addEdit(e,"adj_auto");});
+$("#e-noauto").onchange=ev=>lbEdit(e=>{e.adj_auto=ev.target.checked?false:null;addEdit(e,"adj_auto");});
+$("#e-reset").onclick=()=>lbEdit(e=>{e.rotate_deg=0;e.straighten_deg=0;e.adj_auto=null;["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature"].forEach(k=>e[k]=0);EDIT_KEYS.forEach(k=>addEdit(e,k));});
+const origBtn=$("#e-orig");
+const showOrig=on=>{const e=curLB(),img=$("#lb-img");if(e&&img)img.src=thumbUrl(e,1600,on);};
+origBtn.addEventListener("mousedown",()=>showOrig(true));origBtn.addEventListener("touchstart",ev=>{ev.preventDefault();showOrig(true);});
+["mouseup","mouseleave","touchend"].forEach(n=>origBtn.addEventListener(n,()=>showOrig(false)));
+$("#lb-prev").onclick=()=>{if(S.lb.idx>0){S.lb.idx--;showLB();}};
+$("#lb-next").onclick=()=>{if(S.lb.idx<S.lb.list.length-1){S.lb.idx++;showLB();}};
+document.addEventListener("keydown",ev=>{
+  if(!$("#lightbox").classList.contains("show")){if(ev.key==="Escape")document.querySelectorAll(".modal.show").forEach(m=>m.classList.remove("show"));return;}
+  if(ev.target.tagName==="INPUT"&&["text","datetime-local","number"].includes(ev.target.type))return;
+  if(ev.target.tagName==="SELECT"||ev.target.tagName==="SUMMARY")return;
+  if(ev.key==="ArrowLeft"){ev.preventDefault();$("#lb-prev").click();}
+  else if(ev.key==="ArrowRight"){ev.preventDefault();$("#lb-next").click();}
+  else if(ev.key===" "){ev.preventDefault();const e=curLB();if(e){setInclude(e,!inVideo(e));markDirty();syncLB();}}
+  else if(ev.key==="Escape"){closeLB();}
+});
+
+// ---------- data e ora (correzioni non distruttive) ----------
+const UNKNOWN_DEV="Dispositivo sconosciuto";
+const devKey=e=>(e.device||"").trim()||UNKNOWN_DEV;
+const isoNorm=v=>{v=String(v||"").trim();if(!v)return null;if(v.length===16)v+=":00";return v.slice(0,19);};
+const isoDate=iso=>new Date(isoNorm(iso)+"Z");
+const isoAdd=(iso,sec)=>{const d=isoDate(iso);return isNaN(d)?null:new Date(d.getTime()+Math.round(sec)*1000).toISOString().slice(0,19);};
+const isoDiff=(a,b)=>(isoDate(a)-isoDate(b))/1000;
+function parseOffset(v){
+  if(v===null||v===undefined||v==="")return 0;if(typeof v==="number")return v;
+  let s=String(v).trim().replace(/\s+/g,"").toLowerCase();if(!s)return 0;const sign=s.startsWith("-")?-1:1;s=s.replace(/^[+-]/,"");
+  if(s.includes(":")){const p=s.split(":").map(x=>+x||0);while(p.length<3)p.push(0);return sign*(p[0]*3600+p[1]*60+p[2]);}
+  const m=s.match(/^(?:(\d+(?:\.\d+)?)d)?(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?:in)?)?(?:(\d+(?:\.\d+)?)s)?$/);
+  if(m&&(m[1]||m[2]||m[3]||m[4]))return sign*((+m[1]||0)*86400+(+m[2]||0)*3600+(+m[3]||0)*60+(+m[4]||0));
+  const n=+s;if(isNaN(n))throw new Error("Correzione non valida: "+v);return sign*n;
+}
+function fmtOffset(sec){sec=Math.round(+sec||0);if(!sec)return"";const sg=sec<0?"-":"+";let a=Math.abs(sec);const d=Math.floor(a/86400);a%=86400;const h=Math.floor(a/3600);a%=3600;const m=Math.floor(a/60),x=a%60;
+  return sg+(d?d+"d":"")+(h?h+"h":"")+(m?m+"m":"")+(x?x+"s":"");}
+const devOffset=e=>{try{return parseOffset((S.data.time_offsets||{})[devKey(e)]);}catch(_){return 0;}};
+const timeCorrected=e=>e.kind!=="map"&&(!!e.timestamp_manual||!!devOffset(e));
+function effTs(e){
+  if(e.timestamp_orig===undefined||e.timestamp_orig===null)e.timestamp_orig=e.timestamp||null;
+  if(e.timestamp_manual)return isoNorm(e.timestamp_manual);
+  const off=devOffset(e);return e.timestamp_orig&&off?isoAdd(e.timestamp_orig,off):e.timestamp_orig;
+}
+function applyTimes(){
+  // ricalcola gli orari effettivi e riordina; le mappe restano prima dell'elemento che le seguiva
+  const before=S.data.entries.slice();before.forEach(e=>{if(e.kind!=="map"){const t=effTs(e);if(t)e.timestamp=t;}});
+  const media=before.filter(e=>e.kind!=="map");const mb=new Map();let pend=[];
+  before.forEach(e=>{if(e.kind==="map")pend.push(e);else if(pend.length){mb.set(e,pend);pend=[];}});
+  media.sort((a,b)=>{const x=a.timestamp||"9999",y=b.timestamp||"9999";return x<y?-1:x>y?1:(a.path<b.path?-1:a.path>b.path?1:0);});
+  const out=[];media.forEach(e=>{(mb.get(e)||[]).forEach(m=>out.push(m));out.push(e);});out.push(...pend);
+  const changed=out.some((e,i)=>e!==before[i]);S.data.entries=out;return changed;
+}
+function mediaTimeline(){return S.data.entries.filter(e=>e.kind!=="map");}
+function afterTimeChange(e,msg){
+  const moved=applyTimes();markDirty();
+  if(e&&$("#lightbox").classList.contains("show")){S.lb.list=visible();S.lb.idx=S.lb.list.indexOf(e);if(S.lb.idx<0){S.lb.list=[e];S.lb.idx=0;}syncLB();}else render();
+  const hasMaps=S.data.entries.some(x=>x.kind==="map");
+  toast(msg+(moved?" Timeline riordinata.":"")+(moved&&hasMaps?" Le mappe tra le tappe si aggiornano con 🔄 Ri-analizza.":""),moved&&hasMaps?6000:3500);
+}
+function syncTime(e){
+  if(e.kind==="map")return;effTs(e);
+  const tl=mediaTimeline();const i=tl.indexOf(e);
+  $("#t-dt").value=(e.timestamp||"").slice(0,19);
+  $("#t-pos").textContent=i>=0?`posizione ${i+1} di ${tl.length}`:"";
+  $("#t-prev").disabled=i<=0;$("#t-next").disabled=i<0||i>=tl.length-1;
+  const off=devOffset(e),dev=devKey(e);
+  $("#t-reset").style.display=e.timestamp_manual?"":"none";
+  const dr=$("#t-devreset");dr.style.display=off?"":"none";dr.textContent=`↩ Annulla correzione fotocamera (${fmtOffset(off)})`;
+  const n=[];if(e.timestamp_orig&&e.timestamp_orig!==e.timestamp)n.push("Originale: "+e.timestamp_orig.replace("T"," "));
+  if(e.timestamp_manual)n.push("orario impostato a mano");else if(off)n.push(`correzione fotocamera ${fmtOffset(off)}`);
+  n.push("📷 "+dev);$("#t-note").textContent=n.join(" • ");
+}
+$("#t-one").onclick=()=>{const e=curLB();if(!e)return;const v=isoNorm($("#t-dt").value);if(!v||isNaN(isoDate(v))){toast("Data/ora non valida");return;}
+  effTs(e);e.timestamp_manual=v;afterTimeChange(e,"Orario aggiornato per questo file.");};
+$("#t-dev").onclick=()=>{const e=curLB();if(!e)return;const v=isoNorm($("#t-dt").value);if(!v||isNaN(isoDate(v))){toast("Data/ora non valida");return;}
+  effTs(e);if(!e.timestamp_orig){toast("Questo file non ha un orario originale: usa «Solo questo file»");return;}
+  const dev=devKey(e),off=Math.round(isoDiff(v,e.timestamp_orig));S.data.time_offsets=S.data.time_offsets||{};
+  if(off)S.data.time_offsets[dev]=off;else delete S.data.time_offsets[dev];e.timestamp_manual=null;
+  const cnt=mediaTimeline().filter(x=>devKey(x)===dev).length;
+  afterTimeChange(e,off?`Spostati di ${fmtOffset(off)} i ${cnt} file di «${dev}».`:`Nessuna correzione per «${dev}».`);};
+$("#t-reset").onclick=()=>{const e=curLB();if(!e)return;e.timestamp_manual=null;afterTimeChange(e,"Ripristinato l'orario automatico del file.");};
+$("#t-devreset").onclick=()=>{const e=curLB();if(!e)return;const dev=devKey(e);if(S.data.time_offsets)delete S.data.time_offsets[dev];afterTimeChange(e,`Annullata la correzione di «${dev}».`);};
+function moveBy(dir){
+  const e=curLB();if(!e)return;applyTimes();const tl=mediaTimeline();const i=tl.indexOf(e);const j=i+dir;if(i<0||j<0||j>=tl.length)return;
+  const nb=tl[j],far=tl[j+dir];let t;
+  if(far&&far.timestamp&&nb.timestamp){const gap=isoDiff(nb.timestamp,far.timestamp);t=Math.abs(gap)>=2?isoAdd(far.timestamp,gap/2):isoAdd(nb.timestamp,dir);}
+  else t=nb.timestamp?isoAdd(nb.timestamp,dir):null;
+  if(!t){toast("Il file vicino non ha un orario: impostalo a mano");return;}
+  e.timestamp_manual=t;afterTimeChange(e,dir<0?"Spostato prima.":"Spostato dopo.");
+}
+$("#t-prev").onclick=()=>moveBy(-1);$("#t-next").onclick=()=>moveBy(1);
+$("#btn-times").onclick=()=>{
+  if(!S.data)return;const g=new Map();mediaTimeline().forEach(e=>{effTs(e);const k=devKey(e);if(!g.has(k))g.set(k,[]);g.get(k).push(e);});
+  const offs=S.data.time_offsets||{};const fmt=t=>t?t.replace("T"," ").slice(0,16):"–";
+  const rows=[...g.entries()].sort((a,b)=>b[1].length-a[1].length).map(([k,l])=>{const o=l.map(e=>e.timestamp_orig).filter(Boolean).sort();
+    let off=0;try{off=parseOffset(offs[k]);}catch(_){}
+    return `<tr><td>${esc(k)}</td><td>${l.length}</td><td class="mute">${esc(fmt(o[0]))} → ${esc(fmt(o[o.length-1]))}</td><td><input type="text" data-dev="${esc(k)}" value="${esc(fmtOffset(off))}" placeholder="es. +1h"></td></tr>`;}).join("");
+  $("#t-devs").innerHTML=`<table><tr><th>Fotocamera / telefono</th><th>File</th><th>Orari originali</th><th>Correzione</th></tr>${rows}</table>`;
+  openModal("m-time");
+};
+$("#t-devs-apply").onclick=()=>{
+  const offs={};try{document.querySelectorAll("#t-devs input[data-dev]").forEach(i=>{const v=parseOffset(i.value);if(v)offs[i.dataset.dev]=Math.round(v);});}
+  catch(err){toast(err.message,4000);return;}
+  S.data.time_offsets=offs;closeModal("m-time");const n=Object.keys(offs).length;
+  afterTimeChange(null,n?`Correzioni applicate a ${n} fotocamer${n===1?"a":"e"}.`:"Nessuna correzione d'orario attiva.");
+};
+
+// ---------- filtro media (inclusione / esclusione) ----------
+const ROOT_FOLDER="(cartella principale)";
+const folderKey=e=>{const r=(e.rel_path||"").replace(/\\/g,"/");const i=r.lastIndexOf("/");return i>0?r.slice(0,i):ROOT_FOLDER;};
+function normFilter(f){f=f||{};const a=k=>(f[k]||[]).map(String).filter(x=>x.trim());
+  return {enabled:f.enabled!==false,date_from:(f.date_from||"").trim(),date_to:(f.date_to||"").trim(),exclude_days:a("exclude_days"),
+    exclude_ranges:(f.exclude_ranges||[]).map(r=>Array.isArray(r)?{from:r[0]||"",to:r[1]||""}:{from:r.from||"",to:r.to||""}).filter(r=>r.from||r.to),
+    exclude_devices:a("exclude_devices"),exclude_kinds:a("exclude_kinds"),exclude_folders:a("exclude_folders"),exclude_undated:!!f.exclude_undated};}
+function filterActive(f){f=normFilter(f);return f.enabled&&!!(f.date_from||f.date_to||f.exclude_days.length||f.exclude_ranges.length||f.exclude_devices.length||f.exclude_kinds.length||f.exclude_folders.length||f.exclude_undated);}
+function fBound(v,end){v=(v||"").trim().replace(" ","T");if(!v)return"";if(/^\d{4}-\d{2}-\d{2}$/.test(v))return v+(end?"T23:59:59.999":"T00:00:00");if(v.length===16)return v+(end?":59.999":":00");return v;}
+const fmtB=b=>{const m=/^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)/.exec(b);return m?`${m[3]}/${m[2]}/${m[1]} ${m[4]}:${m[5]}`:b;};
+function filterReason(e,f){
+  if(e.kind==="map"||e.filter_override)return"";f=f||S._flt;if(!f||!f.enabled)return"";
+  if(f.exclude_kinds.includes(e.kind))return e.kind==="video"?"tipo video":"tipo foto";
+  if(f.exclude_devices.length&&f.exclude_devices.includes(devKey(e)))return"fotocamera "+devKey(e);
+  if(f.exclude_folders.length&&f.exclude_folders.includes(folderKey(e)))return"cartella "+folderKey(e);
+  const t=e.timestamp?e.timestamp.slice(0,19):"";if(!t)return f.exclude_undated?"senza data":"";
+  const lo=fBound(f.date_from,false),hi=fBound(f.date_to,true);
+  if(lo&&t<lo.slice(0,19))return"prima del "+fmtB(lo);if(hi&&t>hi)return"dopo il "+fmtB(hi);
+  if(f.exclude_days.includes(t.slice(0,10)))return"giorno "+t.slice(8,10)+"/"+t.slice(5,7)+"/"+t.slice(0,4);
+  for(const r of f.exclude_ranges){const a=fBound(r.from,false),b=fBound(r.to,true);if((!a||t>=a.slice(0,19))&&(!b||t<=b))return`fascia esclusa ${a?fmtB(a).slice(0,11):"…"}${a?fmtB(a).slice(11):""}–${b?fmtB(b).slice(11):"…"}`;}
+  return"";
+}
+const inVideo=e=>e.include&&!filterReason(e);
+function syncFilterCache(){S._flt=S.data&&filterActive(S.data.media_filter)?normFilter(S.data.media_filter):null;}
+function updFilterBtn(){syncFilterCache();const b=$("#btn-filter");if(!b)return;const n=S._flt?S.data.entries.filter(e=>filterReason(e)).length:0;
+  b.classList.toggle("on",!!S._flt);b.textContent=S._flt?`⛔ Filtro media (${n} fuori)`:"⛔ Filtro media";}
+const FL={f:null};
+const dayLabel=d=>{const x=new Date(d+"T12:00:00");return isNaN(x)?d:x.toLocaleDateString("it-IT",{weekday:"short",day:"2-digit",month:"2-digit"});};
+function flRead(){
+  const f=FL.f;f.enabled=$("#fl-on").checked;f.exclude_undated=$("#fl-undated").checked;
+  const dt=(d,t)=>d?(t?d+"T"+t:d):"";f.date_from=dt($("#fl-from-d").value,$("#fl-from-t").value);f.date_to=dt($("#fl-to-d").value,$("#fl-to-t").value);
+  f.exclude_ranges=[...document.querySelectorAll("#fl-ranges .frow")].map(r=>({from:r.querySelector(".rf").value,to:r.querySelector(".rt").value})).filter(r=>r.from||r.to);
+}
+function flChips(id,items,list,cls){ // items: [key,label,count,faded]
+  $(id).innerHTML=items.map(([k,l,c,fd])=>`<button data-k="${esc(k)}" class="${list.includes(k)?"off":""} ${fd?"out":""}" title="${list.includes(k)?"Escluso: clic per rimetterlo":"Clic per escludere"}">${esc(l)}<span class="cnt">${c}</span></button>`).join("")||`<span class="mute">—</span>`;
+  document.querySelectorAll(id+" button").forEach(b=>b.onclick=()=>{const k=b.dataset.k;const i=list.indexOf(k);if(i>=0)list.splice(i,1);else list.push(k);flRender();});
+}
+function flRender(){
+  flRead();const f=FL.f,nf=normFilter(f);const media=mediaTimeline();
+  const lo=fBound(f.date_from,false),hi=fBound(f.date_to,true);
+  const days=new Map();media.forEach(e=>{const d=(e.timestamp||"").slice(0,10);if(d)days.set(d,(days.get(d)||0)+1);});
+  flChips("#fl-days",[...days.entries()].sort().map(([d,c])=>[d,dayLabel(d),c,(lo&&d+"T23:59:59.999"<lo)||(hi&&d+"T00:00:00">hi)]),f.exclude_days);
+  const cnt=(fn)=>{const m=new Map();media.forEach(e=>{const k=fn(e);m.set(k,(m.get(k)||0)+1);});return [...m.entries()].sort((a,b)=>b[1]-a[1]);};
+  flChips("#fl-devs",cnt(devKey).map(([k,c])=>[k,k,c]),f.exclude_devices);
+  flChips("#fl-kinds",[["photo","📷 Foto",media.filter(e=>e.kind==="photo").length],["video","🎬 Video",media.filter(e=>e.kind==="video").length]],f.exclude_kinds);
+  const folders=cnt(folderKey);$("#fl-folders-box").style.display=folders.length>1||f.exclude_folders.length?"":"none";
+  flChips("#fl-folders",folders.map(([k,c])=>[k,k,c]),f.exclude_folders);
+  const out=media.filter(e=>filterReason(e,nf)),keep=media.filter(e=>!filterReason(e,nf));
+  const inc=keep.filter(e=>e.include);
+  $("#fl-sum").textContent=nf.enabled?`Nel filtro ${keep.length} di ${media.length} media (${inc.filter(e=>e.kind==="photo").length} foto e ${inc.filter(e=>e.kind==="video").length} video nel video) • fuori filtro ${out.length}`:"Filtro disattivato: tutti i media seguono solo le tue scelte";
+}
+function flRangeRow(r){const d=document.createElement("div");d.className="frow";
+  d.innerHTML=`dal <input type="datetime-local" class="rf" value="${esc((r.from||"").slice(0,16))}"> al <input type="datetime-local" class="rt" value="${esc((r.to||"").slice(0,16))}"> <button title="Togli questa fascia">✕</button>`;
+  d.querySelector("button").onclick=()=>{d.remove();flRender();};d.querySelectorAll("input").forEach(i=>i.onchange=flRender);$("#fl-ranges").appendChild(d);}
+$("#btn-filter").onclick=()=>{
+  if(!S.data)return;FL.f=normFilter(S.data.media_filter||{});const f=FL.f;
+  const split=v=>{v=(v||"").replace(" ","T");return [v.slice(0,10),v.length>10?v.slice(11,16):""];};
+  const [fd,ft]=split(f.date_from),[td,tt]=split(f.date_to);
+  $("#fl-from-d").value=fd;$("#fl-from-t").value=ft;$("#fl-to-d").value=td;$("#fl-to-t").value=tt;
+  $("#fl-on").checked=!S.data.media_filter||f.enabled;$("#fl-undated").checked=f.exclude_undated;
+  $("#fl-ranges").innerHTML="";f.exclude_ranges.forEach(flRangeRow);
+  const ts=mediaTimeline().map(e=>e.timestamp).filter(Boolean).sort();
+  ["#fl-from-d","#fl-to-d"].forEach(id=>{$(id).min=ts.length?ts[0].slice(0,10):"";$(id).max=ts.length?ts[ts.length-1].slice(0,10):"";});
+  flRender();openModal("m-filter");
+};
+["#fl-on","#fl-undated","#fl-from-d","#fl-from-t","#fl-to-d","#fl-to-t"].forEach(id=>$(id).addEventListener("change",flRender));
+$("#fl-per-clear").onclick=()=>{["#fl-from-d","#fl-from-t","#fl-to-d","#fl-to-t"].forEach(id=>$(id).value="");flRender();};
+$("#fl-addrange").onclick=()=>{const ts=mediaTimeline().map(e=>e.timestamp).filter(Boolean).sort();const d=(ts[0]||"").slice(0,10);flRangeRow({from:d?d+"T12:00":"",to:d?d+"T14:00":""});flRender();};
+function flDone(msg){closeModal("m-filter");markDirty();syncFilterCache();
+  const n=S.data.entries.filter(e=>filterReason(e)).length;render();
+  toast(msg||(S._flt?`Filtro applicato: ${n} media fuori filtro. Premi «⏱ Adatta foto MP3» per ricalcolare le durate, oppure 🔄 Ri-analizza per ripescare foto scartate per la musica e aggiornare le mappe.`:"Filtro disattivato."),7000);}
+$("#fl-apply").onclick=()=>{flRead();const f=normFilter(FL.f);
+  for(const r of f.exclude_ranges)if(r.from&&r.to&&r.from>r.to){toast("Una fascia oraria finisce prima di iniziare",4000);return;}
+  if(f.date_from&&f.date_to&&fBound(f.date_from,false)>fBound(f.date_to,true)){toast("Il periodo finisce prima di iniziare",4000);return;}
+  if(filterActive({...f,enabled:true}))S.data.media_filter=f;else delete S.data.media_filter;
+  if(S.filter==="flt"&&!filterActive(S.data.media_filter))S.filter="all";flDone();};
+$("#fl-clear").onclick=()=>{delete S.data.media_filter;if(S.filter==="flt")S.filter="all";flDone("Filtro rimosso: contano solo le tue scelte su ogni file.");};
+
+// ---------- opzioni cartella media (sottocartelle / RAW) ----------
+function mediaCountText(c,rec,noraw){
+  c=c||{};const media=(c.media_here||0)+(rec?(c.media_sub||0):0);const raw=(c.raw_here||0)+(rec?(c.raw_sub||0):0);
+  let t=`Verranno letti ${media} foto/video${c.truncated?" (conteggio parziale)":""}`;
+  if(raw)t+=noraw?` • ${raw} RAW esclusi`:` + fino a ${raw} RAW (saltati quelli col JPEG accanto)`;
+  if(!rec&&(c.media_sub||c.raw_sub))t+=` • ${(c.media_sub||0)+(c.raw_sub||0)} file nelle sottocartelle ignorati`;
+  return t;
+}
+function syncMediaOpt(){if(!S.data)return;S.data.options=S.data.options||{};S.data.options.recursive=$("#f-rec").checked;S.data.options.include_raw=!$("#f-noraw").checked;
+  markDirty();toast("Opzioni media cambiate: usa 🔄 Ri-analizza per rileggere la cartella");}
+$("#f-rec").addEventListener("change",syncMediaOpt);$("#f-noraw").addEventListener("change",syncMediaOpt);
+async function countNewMedia(){const d=$("#n-media").value.trim();if(!d){$("#n-mcount").textContent="";return;}
+  try{const j=await api("/api/browse?kind=media&path="+encodeURIComponent(d));$("#n-mcount").textContent=mediaCountText(j.counts,$("#n-rec").checked,$("#n-noraw").checked);}catch(e){$("#n-mcount").textContent="";}}
+["n-rec","n-noraw"].forEach(id=>$("#"+id).addEventListener("change",countNewMedia));
+function browseWill(){if(B.kind==="media")$("#b-will").textContent=mediaCountText(B.counts,$("#b-rec").checked,$("#b-noraw").checked);}
+["b-rec","b-noraw"].forEach(id=>$("#"+id).addEventListener("change",browseWill));
+
+// ---------- browser cartelle ----------
+let B={kind:"media",target:null,path:""};
+async function browse(kind,target){
+  B={kind,target,path:""};let cur=target?$("#"+target).value.trim():"";if(!cur&&(kind==="workdir"||kind==="project"))cur=S.info.workdir||"";
+  $("#b-title").textContent={media:"📁 Scegli la cartella dei media",mp3:"🎵 Scegli la cartella degli MP3",output:"🎬 Scegli dove salvare il video",
+    workdir:"📂 Scegli la cartella dei progetti",project:"📄 Apri un progetto .json"}[kind];
+  $("#b-mp4wrap").style.display=kind==="output"?"block":"none";
+  $("#b-jsonwrap").style.display=(kind==="workdir"||kind==="project")?"block":"none";
+  $("#b-mediaopts").style.display=kind==="media"?"flex":"none";
+  if(kind==="media"){const pre=target==="f-media"?"f":"n";$("#b-rec").checked=$("#"+pre+"-rec").checked;$("#b-noraw").checked=$("#"+pre+"-noraw").checked;}
+  $("#b-choose").style.display=kind==="project"?"none":"";
+  $("#b-choose").textContent=kind==="output"?"Usa questo file":(kind==="workdir"&&!target?"Usa questa cartella per i progetti":"Scegli questa cartella");
+  let start=cur;if(kind==="output"&&cur){const parts=cur.split(/[\\/]/);$("#b-fname").value=parts.pop()||"vacanze.mp4";start=parts.join("/")||"/";}
+  if(kind==="output"&&!cur)$("#b-fname").value=(S.name?S.name.replace(/\.json$/i,""):"vacanze")+".mp4";
+  $("#b-mkrow").style.display="none";
+  openModal("m-browse");await browseTo(start);
+}
+async function browseTo(p){
+  try{const j=await api("/api/browse?kind="+B.kind+"&path="+encodeURIComponent(p||""));B.path=j.path;B.sep=j.sep||"/";$("#b-path").value=j.path;
+    $("#b-short").innerHTML=j.shortcuts.map(s=>`<button data-p="${esc(s.path)}">${esc(s.label)}</button>`).join("");
+    document.querySelectorAll("#b-short button").forEach(b=>b.onclick=()=>browseTo(b.dataset.p));
+    const c=j.counts||{};B.counts=c;
+    $("#b-counts").textContent=B.kind==="media"
+      ?`Qui: ${c.media_here||0} foto/video${c.raw_here?` + ${c.raw_here} RAW`:""} • nelle ${c.subdirs||0} sottocartelle: ${c.media_sub||0} foto/video${c.raw_sub?` + ${c.raw_sub} RAW`:""}${c.truncated?" (conteggio parziale)":""}`
+      :`In questa cartella: ${c.media||0} media • ${c.mp3||0} mp3 • ${c.mp4||0} mp4${c.truncated?" (conteggio parziale)":""}`;
+    browseWill();
+    $("#b-list").innerHTML=(j.dirs.length?j.dirs.map(d=>`<div data-p="${esc(d.path)}">📁 ${esc(d.name)}</div>`).join(""):`<div class="mute">Nessuna sottocartella</div>`)+(j.files||[]).filter(f=>!f.project).map(f=>`<div class="mute">🎵 ${esc(f.name)}</div>`).join("");
+    const pj=(j.files||[]).filter(f=>f.project);
+    $("#b-json").innerHTML=pj.map(f=>`<div data-f="${esc(f.path)}">🗂 ${esc(f.name)}</div>`).join("")||`<div class="mute">Nessun progetto qui</div>`;
+    document.querySelectorAll("#b-json div[data-f]").forEach(d=>d.onclick=()=>openProjectFile(d.dataset.f));
+    document.querySelectorAll("#b-list div[data-p]").forEach(d=>d.onclick=()=>browseTo(d.dataset.p));
+    $("#b-mp4").innerHTML=(j.mp4s||[]).map(f=>`<div data-n="${esc(f.name)}" data-p="${esc(f.path)}">🎬 ${esc(f.name)} <span class="mute">(${f.size_mb} MB)</span> <button data-play="${esc(f.path)}">▶</button></div>`).join("")||`<div class="mute">Nessun MP4</div>`;
+    document.querySelectorAll("#b-mp4 div[data-n]").forEach(d=>d.onclick=ev=>{if(ev.target.dataset.play){ev.stopPropagation();showVideo(ev.target.dataset.play);return;}$("#b-fname").value=d.dataset.n;});
+    $("#b-up").onclick=()=>j.parent&&browseTo(j.parent);
+  }catch(e){toast(e.message);}
+}
+$("#b-go").onclick=()=>browseTo($("#b-path").value);
+$("#b-mkbtn").onclick=()=>{$("#b-mkrow").style.display="flex";$("#b-mkname").value="";$("#b-mkname").focus();};
+$("#b-mkno").onclick=()=>{$("#b-mkrow").style.display="none";};
+async function makeDir(){const name=$("#b-mkname").value.trim();if(!name)return;
+  try{const r=await post("/api/mkdir",{parent:B.path,name});$("#b-mkrow").style.display="none";toast("Cartella creata: "+r.path);await browseTo(r.path);}catch(e){toast(e.message,4000);}}
+$("#b-mkok").onclick=makeDir;
+$("#b-mkname").addEventListener("keydown",e=>{if(e.key==="Enter")makeDir();if(e.key==="Escape")$("#b-mkrow").style.display="none";});
+$("#b-path").addEventListener("keydown",e=>{if(e.key==="Enter")browseTo(e.target.value);});
+$("#b-choose").onclick=()=>{
+  if(B.kind==="workdir"&&!B.target){closeModal("m-browse");setWorkdir(B.path);return;}
+  let v=B.path;if(B.kind==="output"){let f=$("#b-fname").value.trim()||"vacanze.mp4";if(!/\.mp4$/i.test(f))f+=".mp4";v=B.path.replace(/[\\/]$/,"")+B.sep+f;}
+  const inp=$("#"+B.target);inp.value=v;inp.dispatchEvent(new Event("input"));inp.dispatchEvent(new Event("change"));closeModal("m-browse");
+  if(B.kind==="media"){const pre=B.target==="f-media"?"f":"n";$("#"+pre+"-rec").checked=$("#b-rec").checked;$("#"+pre+"-noraw").checked=$("#b-noraw").checked;}
+  if(B.target==="f-media"){S.data.media_dir=v;S.data.options=S.data.options||{};S.data.options.recursive=$("#b-rec").checked;S.data.options.include_raw=!$("#b-noraw").checked;
+    S.dirty=true;(async()=>{await save();await openProject(S.name);  // i file si ritrovano sotto la nuova cartella (percorso relativo)
+      const L=(S.data&&S.data._local)||{};toast(L.missing?"Cartella media cambiata: usa 🔄 Ri-analizza":"Cartella media cambiata: tutti i file ritrovati",4000);})();}
+  if(B.target==="n-media")countNewMedia();
+  if(B.target==="n-output")checkOutput("n-output","n-outbadge",null);
+};
+
+// ---------- nuovo progetto ----------
+function openNew(){
+  $("#n-rec").checked=true;$("#n-noraw").checked=true;$("#n-mcount").textContent="";
+  $("#n-wd").value=S.info.workdir||"";$("#n-name").value="";$("#n-media").value="";$("#n-music").value="";$("#n-output").value="";$("#n-title").value="";$("#n-subtitle").value="";$("#n-outbadge").textContent="–";
+  openModal("m-new");
+}
+$("#btn-new").onclick=openNew;
+$("#n-output").addEventListener("input",()=>{clearTimeout(S._no);S._no=setTimeout(()=>checkOutput("n-output","n-outbadge",null),350);});
+$("#n-media").addEventListener("change",()=>{countNewMedia();if(!$("#n-name").value){const n=$("#n-media").value.split(/[\\/]/).filter(Boolean).pop()||"progetto";$("#n-name").value=n.replace(/[^\w\-. ]+/g,"_")+".json";}});
+async function createProject(){
+  let name=$("#n-name").value.trim();if(!name){toast("Indica il nome del file .json");return;}if(!/\.json$/i.test(name))name+=".json";
+  if(!$("#n-media").value.trim()){toast("Scegli la cartella con foto e video");return;}
+  const options={recursive:$("#n-rec").checked,include_raw:!$("#n-noraw").checked};document.querySelectorAll("#n-opts [data-o]").forEach(i=>options[i.dataset.o]=i.type==="checkbox"?i.checked:i.value);
+  const body={name,workdir:$("#n-wd").value.trim(),media_dir:$("#n-media").value.trim(),music_dir:$("#n-music").value.trim(),output:$("#n-output").value.trim(),title:$("#n-title").value.trim(),subtitle:$("#n-subtitle").value.trim(),
+    min_photo_dur:+$("#n-min").value,max_photo_dur:+$("#n-max").value,max_video_dur:+$("#n-maxv").value,options};
+  try{await post("/api/new-project",body);closeModal("m-new");S.name=name;S.pendingOpen=name;startPolling("Analisi");await loadList(name);}catch(e){toast(e.message,4000);}
+}
+
+// ---------- runner ----------
+$("#btn-reanalyze").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"analyze"});S.pendingOpen=S.name;startPolling("Ri-analisi");}catch(e){toast(e.message);}};
+$("#btn-preview").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"preview"});startPolling("Anteprima 720p");}catch(e){toast(e.message);}};
+$("#btn-preview360").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"preview360"});startPolling("Anteprima 360p");}catch(e){toast(e.message);}};
+$("#btn-render").onclick=async()=>{
+  if(!S.name)return;await save();const j=await checkOutput();
+  const go=async out=>{closeModal("m-over");try{const r=await post("/api/run",{name:S.name,mode:"render",output:out});startPolling("Render 1080p");if(out!==S.data.output){$("#f-output").value=r.output;S.data.output=r.output;markDirty();}}catch(e){toast(e.message);}};
+  if(j&&j.exists){$("#o-text").innerHTML=`<code>${esc(j.path)}</code> (${j.size_mb} MB) esiste già. Vuoi sovrascriverlo o salvare come <code>${esc(j.v2_path.split(/[\\/]/).pop())}</code>?`;
+    $("#o-over").onclick=()=>go(j.path);$("#o-v2").onclick=()=>go(j.v2_path);openModal("m-over");}
+  else go(S.data.output||$("#f-output").value.trim());
+};
+function startPolling(title){
+  $("#jobpanel").style.display="block";$("#jobtitle").textContent=title;$("#joblog").textContent="";$("#player").style.display="none";S.job.since=0;
+  $("#btn-cancel").style.display="";clearInterval(S.job.poll);S.job.poll=setInterval(pollJob,700);pollJob();
+  ["btn-reanalyze","btn-preview360","btn-preview","btn-render"].forEach(id=>$("#"+id).disabled=true);
+}
+async function pollJob(){
+  let j;try{j=await api("/api/job?since="+S.job.since);}catch(e){return;}
+  S.job.since=j.next;const log=$("#joblog");if(j.lines.length){log.textContent+=j.lines.join("\n")+"\n";log.scrollTop=log.scrollHeight;}
+  $("#jobbar").style.width=j.progress+"%";$("#jobpct").textContent=j.progress.toFixed(0)+"%";$("#jobstage").textContent=j.stage||"";$("#jobeta").textContent=j.eta?"ETA "+j.eta:"";
+  if(j.status!=="running"){
+    clearInterval(S.job.poll);$("#btn-cancel").style.display="none";["btn-reanalyze","btn-preview360","btn-preview","btn-render"].forEach(id=>$("#"+id).disabled=false);
+    if(j.status==="done"){$("#jobtitle").textContent+=" ✓";if(j.output&&j.output_exists){showVideo(j.output);checkOutput();}
+      if(j.mode==="analyze"){const n=S.pendingOpen||S.name;S.dirty=false;await loadList(n);toast("Analisi completata");}}
+    else if(j.status==="error"){$("#jobtitle").textContent+=" ✕ errore";log.style.display="block";}
+    else if(j.status==="cancelled"){$("#jobtitle").textContent+=" ■ annullato";}
+  }
+}
+function showVideo(path){
+  $("#jobpanel").style.display="block";$("#player").style.display="block";const url="/api/video?path="+encodeURIComponent(path);
+  const v=$("#video");v.src=url;$("#dl").href=url+"&download=1";$("#vidpath").textContent=path;closeModal("m-browse");
+}
+$("#btn-cancel").onclick=()=>post("/api/cancel",{}).catch(e=>toast(e.message));
+$("#btn-log").onclick=()=>{const l=$("#joblog");l.style.display=l.style.display==="block"?"none":"block";};
+$("#btn-closejob").onclick=()=>{$("#jobpanel").style.display="none";$("#video").pause();};
+window.addEventListener("beforeunload",e=>{if(S.dirty){save();}});
+
+// ---------- avvio ----------
+buildSliders();
+(async()=>{try{await openProjects();const j=await api("/api/job");if(j.status==="running"){startPolling(j.mode);}}catch(e){toast("Errore: "+e.message,5000);}})();
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    sys.exit(main())

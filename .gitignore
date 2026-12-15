@@ -1,0 +1,13 @@
+# MontaggioVacanze: solo codice nel repository.
+# I progetti (.json), i video e i dati vanno nella cartella dati (default ~/MontaggioVacanze-dati/progetti).
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# dati utente finiti per errore nella cartella del codice
+/*.json
+/*.json.bak
+/*.json.tmp
+*.mp4
+*.log
+*_capitoli.txt
