@@ -1663,7 +1663,7 @@ def resolve_photo_timestamp(meta: Mapping[str, Any], path: Path) -> Tuple[_dt.da
     """Orario locale finale: EXIF, oppure GPS (UTC -> fuso delle coordinate) se manca/diverge > 120s.
 
     Se l'EXIF ha anche l'offset (OffsetTimeOriginal) ed EXIF-offset coincide con l'UTC del GPS, l'orario EXIF
-    e' l'ora locale reale e vince: in mare il fuso delle coordinate e' quello nautico (Etc/GMT...), non l'ora
+    e' l'ora locale reale e vince (tolleranza 300 s): in mare il fuso delle coordinate e' quello nautico (Etc/GMT...), non l'ora
     della nave, e il GPS sposterebbe la foto di 1-2 ore."""
     exif_dt = meta.get("exif_dt")
     gps_local = None
@@ -1673,7 +1673,8 @@ def resolve_photo_timestamp(meta: Mapping[str, Any], path: Path) -> Tuple[_dt.da
         off = parse_utc_offset(meta.get("offset"))
         gps_utc = meta["gps_utc"].replace(tzinfo=None) if meta["gps_utc"].tzinfo is None \
             else meta["gps_utc"].astimezone(_dt.timezone.utc).replace(tzinfo=None)
-        if off is not None and abs(((exif_dt - off) - gps_utc).total_seconds()) <= 120:
+        # 300 s: l'UTC del GPS e' quello dell'ultimo fix, che puo' avere qualche minuto
+        if off is not None and abs(((exif_dt - off) - gps_utc).total_seconds()) <= 300:
             return exif_dt, "exif"
         if abs((exif_dt - gps_local).total_seconds()) > 120:
             return gps_local, "gps"
