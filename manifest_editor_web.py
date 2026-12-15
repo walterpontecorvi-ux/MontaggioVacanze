@@ -1160,7 +1160,7 @@ main{padding:14px 16px 160px}
 .pitem .m{font-size:12px;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pitem .g{flex:1;min-width:0}
 #wdbar code{background:#0b0c0f;padding:3px 7px;border-radius:6px;word-break:break-all}
-.toast{position:fixed;right:16px;top:64px;z-index:80;background:#24324a;border:1px solid #3a5a8c;padding:8px 14px;border-radius:9px;display:none;max-width:420px}
+.toast{position:fixed;right:16px;top:64px;z-index:99999;background:#24324a;border:1px solid #3a5a8c;padding:8px 14px;border-radius:9px;display:none;max-width:420px}
 @media (max-width:700px){.row label.l{width:100%}#lb-side{flex:1 1 100%}}
 </style>
 </head>
@@ -1377,7 +1377,8 @@ const EDIT_KEYS=["rotate_deg","straighten_deg","adj_auto","adj_shadows","adj_exp
 function toast(msg,ms=2600){const t=$("#toast");t.textContent=msg;t.style.display="block";clearTimeout(t._h);t._h=setTimeout(()=>t.style.display="none",ms);}
 async function api(path,opts){const r=await fetch(path,opts);const ct=r.headers.get("content-type")||"";const j=ct.includes("json")?await r.json():null;if(!r.ok||(j&&j.ok===false))throw new Error((j&&j.error)||("HTTP "+r.status));return j;}
 const post=(p,b)=>api(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});
-function openModal(id){const m=$("#"+id);if(m.parentNode&&m!==m.parentNode.lastElementChild)m.parentNode.appendChild(m);m.classList.add("show");}  // l'ultima aperta sta sopra
+let modalZ=50;  // l'ultima finestra aperta sta sempre sopra alle altre
+function openModal(id){const m=$("#"+id);m.style.zIndex=String(++modalZ);m.classList.add("show");}
 function closeModal(id){$("#"+id).classList.remove("show");}
 const fmtT=s=>{s=Math.max(0,Math.round(s));const m=Math.floor(s/60),x=s%60;return m+":"+String(x).padStart(2,"0");};
 
