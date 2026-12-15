@@ -710,6 +710,25 @@ def test_parse_time_offset():
         assert mv.parse_time_offset(v) == exp, v
 
 
+def test_resolve_photo_timestamp_at_sea_keeps_exif_with_offset():
+    # foto in navigazione (crociera 2026): il fuso delle coordinate e' nautico (UTC+0/+1), l'ora della nave +02:00
+    if mv.timezone_at(41.79, 4.66) is None:
+        pytest.skip("timezonefinder non disponibile")
+    p = Path("x.jpg")
+    meta = {"exif_dt": dt.datetime(2026, 7, 27, 21, 40, 3), "offset": "+02:00",
+            "gps_utc": dt.datetime(2026, 7, 27, 19, 40, 2), "lat": 41.7877728, "lon": 4.6614736}
+    assert mv.resolve_photo_timestamp(meta, p) == (dt.datetime(2026, 7, 27, 21, 40, 3), "exif")
+    # stesso caso senza offset EXIF: resta la vecchia regola (ora GPS nel fuso delle coordinate)
+    ts, src = mv.resolve_photo_timestamp(dict(meta, offset=None), p)
+    assert src == "gps" and ts != meta["exif_dt"]
+    # orologio della fotocamera davvero sbagliato (EXIF-offset non coincide col GPS): vince il GPS
+    wrong = dict(meta, exif_dt=dt.datetime(2026, 7, 27, 23, 10, 0))
+    assert mv.resolve_photo_timestamp(wrong, p)[1] == "gps"
+    assert mv.parse_utc_offset("+02:00") == dt.timedelta(hours=2)
+    assert mv.parse_utc_offset("-0530") == -dt.timedelta(hours=5, minutes=30)
+    assert mv.parse_utc_offset("") is None and mv.parse_utc_offset(None) is None
+
+
 def test_apply_time_corrections_offset_manual_and_resort():
     t0 = dt.datetime(2026, 8, 1, 10, 0)
     a = _src("a.jpg", t0, None, None, "f", "Apple iPhone 15")

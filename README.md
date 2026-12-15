@@ -46,7 +46,9 @@ Servizio sempre attivo (Linux con systemd): `./install_systemd_service.sh` (serv
    (servono `rawpy` ed `exifread`, installati da setup_venv.sh; un RAW con accanto il JPEG dello stesso scatto viene saltato)
    e video `.mp4 .mov .m4v .avi .mkv .webm .3gp`. Foto: `DateTimeOriginal/Digitized/DateTime`, `OffsetTimeOriginal`, GPS
    (lat, lon, data/ora UTC convertita nel fuso delle coordinate con `timezonefinder` + `zoneinfo`; se l'orario EXIF manca
-   o differisce più di 120 s vince il GPS). Video via `ffmpeg -i`, con priorità a `com.apple.quicktime.creationdate`
+   o differisce più di 120 s vince il GPS, tranne quando EXIF meno `OffsetTimeOriginal` coincide con l'UTC del GPS: allora
+   l'EXIF è l'ora locale reale e resta, così le foto scattate in mare non prendono il fuso nautico delle coordinate,
+   v5.8.2; alla Ri-analisi gli orari già in cache vengono rivalutati). Video via `ffmpeg -i`, con priorità a `com.apple.quicktime.creationdate`
    rispetto a `creation_time`.
 2. **Coerenza spazio-temporale**: gemelli foto/video (Live Photo) allineati se discordano più di 300 s. Il nome simile
    (IMG_1234.HEIC / IMG_1234.MOV) da solo non basta, perché telefoni e fotocamere diversi riusano gli stessi nomi: con

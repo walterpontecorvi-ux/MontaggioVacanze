@@ -85,7 +85,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.8.1"
+APP_VERSION = "5.8.2"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -1647,13 +1647,34 @@ def extract_raw_metadata(path: Path, info: Dict[str, Any]) -> Dict[str, Any]:
     return info
 
 
+_RE_UTC_OFFSET = re.compile(r"^([+-])(\d{1,2}):?(\d{2})$")
+
+
+def parse_utc_offset(v: Any) -> Optional[_dt.timedelta]:
+    """Offset EXIF (OffsetTimeOriginal) come "+02:00", "-0530", "+2:00" -> timedelta; None se assente/non valido."""
+    m = _RE_UTC_OFFSET.match(str(v or "").strip())
+    if not m:
+        return None
+    off = _dt.timedelta(hours=int(m.group(2)), minutes=int(m.group(3)))
+    return -off if m.group(1) == "-" else off
+
+
 def resolve_photo_timestamp(meta: Mapping[str, Any], path: Path) -> Tuple[_dt.datetime, str]:
-    """Orario locale finale: EXIF, oppure GPS (UTC -> fuso delle coordinate) se manca/diverge > 120s."""
+    """Orario locale finale: EXIF, oppure GPS (UTC -> fuso delle coordinate) se manca/diverge > 120s.
+
+    Se l'EXIF ha anche l'offset (OffsetTimeOriginal) ed EXIF-offset coincide con l'UTC del GPS, l'orario EXIF
+    e' l'ora locale reale e vince: in mare il fuso delle coordinate e' quello nautico (Etc/GMT...), non l'ora
+    della nave, e il GPS sposterebbe la foto di 1-2 ore."""
     exif_dt = meta.get("exif_dt")
     gps_local = None
     if meta.get("gps_utc") is not None:
         gps_local = utc_to_local_at(meta["gps_utc"], meta.get("lat"), meta.get("lon"))
     if exif_dt is not None and gps_local is not None:
+        off = parse_utc_offset(meta.get("offset"))
+        gps_utc = meta["gps_utc"].replace(tzinfo=None) if meta["gps_utc"].tzinfo is None \
+            else meta["gps_utc"].astimezone(_dt.timezone.utc).replace(tzinfo=None)
+        if off is not None and abs(((exif_dt - off) - gps_utc).total_seconds()) <= 120:
+            return exif_dt, "exif"
         if abs((exif_dt - gps_local).total_seconds()) > 120:
             return gps_local, "gps"
         return exif_dt, "exif"
@@ -4493,6 +4514,15 @@ def run_analysis(args: argparse.Namespace) -> Tuple[List[TimelineEntry], List[Di
                     cache.put(p, params + f"|{kind}", e.to_dict())
                 except Exception as ex:
                     LOG.debug("metadati dispositivo non leggibili %s: %s", p, ex)
+            if kind == "photo" and e.timestamp_source == "gps":  # cache di versioni < 5.8.2: rivaluta l'orario
+                try:
+                    ts, src = resolve_photo_timestamp(extract_photo_metadata(p), p)
+                    if src != e.timestamp_source or dt_to_iso(ts) != e.timestamp:
+                        e.set_dt(ts)
+                        e.timestamp_source, e.timestamp_orig = src, None
+                        cache.put(p, params + "|photo", e.to_dict())
+                except Exception as ex:
+                    LOG.debug("orario non rivalutabile %s: %s", p, ex)
         elif kind == "photo":
             e = analyze_photo(p, media_dir, ai, not args.no_straighten)
             cache.put(p, params + "|photo", e.to_dict())
