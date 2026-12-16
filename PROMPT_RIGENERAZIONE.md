@@ -134,8 +134,12 @@ subito prima dell'elemento che la seguiva.
 - Le località GeoNames con feature code `PPLX, PPLH, PPLQ, PPLW, PPLCH` (sezioni/quartieri, storici, abbandonati)
   **non** devono mai diventare il comune; i PPLX servono come quartiere di ripiego offline (entro 1.2 km).
 - **Online**, comune/quartiere/municipio vengono dai confini amministrativi di OSM Nominatim `/reverse`
-  (`format=jsonv2`, `zoom=18`, `namedetails=1`, `accept-language=it`), al massimo **1 richiesta al secondo**, User-Agent
+  (`format=jsonv2`, `zoom=18`, `namedetails=1`, `accept-language=it,en`), al massimo **1 richiesta al secondo**, User-Agent
   dedicato, cache SQLite **permanente** a celle di circa 45 m (0.0004°), disattivazione automatica dopo errori ripetuti.
+- (v5.9.1) Etichette **solo in caratteri latini** (`_is_latin` via `unicodedata`): i campi indirizzo non latini vengono
+  scartati, il POI prova `name:it` > name > `name:en` > `int_name` > `name:latin`; se il comune OSM coincide con il nome
+  internazionale GeoNames (`places.name`) entro 30 km si usa `name_it` ("Addis Ababa" → "Addis Abeba"); le risposte
+  in cache con nomi non latini vengono richieste di nuovo (offline: campi non latini svuotati, ripiego su GeoNames).
 - `parse_nominatim_reverse(data, lat, lon)` restituisce `{poi, district, subdivision, city, country, cc}`:
   comune = city > town > village > municipality; quartiere = suburb > quarter > neighbourhood > hamlet (frazione) >
   city_block; municipio/circoscrizione = city_district > borough, e un suburb che si chiama "Municipio …",
