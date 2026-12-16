@@ -362,6 +362,14 @@ Interfaccia (tutto in italiano):
 - Lightbox con navigazione ← → Spazio (includi/escludi) Esc, player per i video, ed **editor foto stile Shotwell**:
   rotazioni ±90°, Auto, "Originale" tenendo premuto il pulsante, cursori Raddrizza/Esposizione/Contrasto/Saturazione/
   Temperatura/Ombre con doppio clic per azzerare, Ripristina; anteprima calcolata dal server.
+- (v5.9) Per tablet: pulsante grande **✓ Nel video / ✕ Esclusa** sopra la foto e **Escludi/Includi dal video** nel
+  pannello (stessa funzione dello Spazio), scorrimento col dito sulla foto per passare alla precedente/successiva.
+- (v5.9) **✂ Ritaglia…** (solo foto): campo manifest `crop_rect` = `[x, y, w, h]` normalizzato 0..1 sull'immagine già
+  ruotata e raddrizzata (in `EDIT_FIELDS`, conservato alla Ri-analisi via `user_edits`); applicato in
+  `apply_photo_edits_and_enhance` dopo il raddrizzamento, aggiornando le coordinate dei volti (volto fuori ritaglio =
+  nessun volto). Riquadro trascinabile con pallini touch (pointer events), proporzioni Libero/16:9/4:3/3:2/1:1/9:16,
+  Applica/Annulla/Rimuovi; durante il ritaglio l'anteprima usa `&nocrop=1`. Ruotare di 90° cancella il ritaglio.
+  Nel render la foto ritagliata segue le regole normali (verticale intera su sfondo, altrimenti riempie il 16:9).
 - **🕒 Data e ora** nel lightbox (foto e video): campo `datetime-local`, **Solo questo file** (`timestamp_manual`),
   **Tutta la fotocamera** (`time_offsets[device] = nuovo - timestamp_orig`), **⇠ Sposta prima / Sposta dopo ⇢**
   (orario manuale a metà tra i due vicini, o ±1 s), annulla per file e per fotocamera, posizione "n di N". Pulsante

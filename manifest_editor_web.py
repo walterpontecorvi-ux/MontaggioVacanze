@@ -438,6 +438,8 @@ def parse_edits(q: Dict[str, List[str]]) -> Optional[Dict[str, Any]]:
         v = q[k][0]
         if k == "adj_auto":
             e[k] = True if v == "true" else (False if v == "false" else None)
+        elif k == "crop_rect":
+            e[k] = mv.normalize_crop_rect(v)
         elif k == "rotate_deg":
             try:
                 e[k] = int(float(v)) % 360
@@ -449,6 +451,8 @@ def parse_edits(q: Dict[str, List[str]]) -> Optional[Dict[str, Any]]:
             except ValueError:
                 e[k] = 0.0
     e["is_v1"] = q.get("is_v1", ["0"])[0] in ("1", "true")
+    if q.get("nocrop", ["0"])[0] == "1":  # anteprima per lo strumento Ritaglia: foto intera
+        e["crop_rect"] = None
     if "adj_auto" not in e:
         e["adj_auto"] = None
     return e
@@ -1139,6 +1143,21 @@ main{padding:14px 16px 160px}
 .sl input[type=range]{width:100%}
 .lb-nav{position:absolute;top:50%;transform:translateY(-50%);background:#0008;border:none;font-size:22px;padding:10px 12px}
 #lb-prev{left:6px}#lb-next{right:6px}
+#lb-inc{position:absolute;left:8px;top:8px;z-index:3;font-size:15px;font-weight:600;padding:9px 14px;border-radius:22px;box-shadow:0 2px 8px #0008;touch-action:manipulation}
+#lb-inc.on{background:var(--ok);border-color:var(--ok);color:#fff}
+#lb-inc.off{background:var(--bad);border-color:var(--bad);color:#fff}
+#lb-inc.flt{background:#8c6d1d;border-color:#c79a2a;color:#fff}
+#lb-incside{font-weight:600;padding:9px 12px}
+#lb-incside.on{border-color:var(--ok)}#lb-incside.off{border-color:var(--bad)}
+#crop-layer{position:absolute;z-index:4;touch-action:none}
+#crop-shade{position:absolute;inset:0;overflow:hidden;pointer-events:none}
+#crop-frame{position:absolute;cursor:move;touch-action:none}
+#crop-box{position:absolute;box-shadow:0 0 0 9999px #000a;outline:2px solid #fff;pointer-events:none;
+  background-image:linear-gradient(#fff6,#fff6),linear-gradient(#fff6,#fff6),linear-gradient(#fff6,#fff6),linear-gradient(#fff6,#fff6);
+  background-size:1px 100%,1px 100%,100% 1px,100% 1px;background-position:33.33% 0,66.66% 0,0 33.33%,0 66.66%;background-repeat:no-repeat}
+#crop-frame .h{position:absolute;width:26px;height:26px;margin:-13px 0 0 -13px;background:#fff;border:2px solid var(--acc);border-radius:50%;touch-action:none}
+#crop-bar{display:none;flex-direction:column;gap:8px}
+#crop-bar .ar button.on{background:var(--acc);border-color:var(--acc);color:#fff}
 .spin{position:absolute;right:10px;top:10px;font-size:12px;background:#000a;padding:2px 8px;border-radius:6px;display:none}
 #lb-map{border-top:1px solid var(--line);padding-top:8px;flex-direction:column;gap:6px}
 #lb-map select,#lb-map input[type=text]{width:100%}
@@ -1327,10 +1346,10 @@ main{padding:14px 16px 160px}
 </div></div>
 
 <div class="modal" id="lightbox"><div class="box">
-  <div id="lb-view"><button class="lb-nav" id="lb-prev">‹</button><button class="lb-nav" id="lb-next">›</button><span class="spin" id="lb-spin">⏳</span></div>
+  <div id="lb-view"><button id="lb-inc" title="Includi/escludi dal video (Spazio)"></button><button class="lb-nav" id="lb-prev">‹</button><button class="lb-nav" id="lb-next">›</button><span class="spin" id="lb-spin">⏳</span></div>
   <div id="lb-side">
     <div class="row" style="justify-content:space-between;margin:0"><b id="lb-name"></b><button onclick="closeLB()">✕</button></div>
-    <div id="lb-status"></div>
+    <div class="row" style="margin:0;gap:8px;align-items:center"><div id="lb-status"></div><button id="lb-incside" class="grow" title="Includi/escludi dal video (Spazio)"></button></div>
     <div class="mute" id="lb-info" style="font-size:12px"></div>
     <div id="lb-time">
       <div class="row"><b>🕒 Data e ora</b><span class="mute" id="t-pos" style="font-size:12px"></span></div>
@@ -1355,12 +1374,22 @@ main{padding:14px 16px 160px}
       <div class="row"><button id="mp-del">🗑 Elimina questa mappa</button></div>
     </div>
     <div id="lb-edit">
+     <div id="crop-bar">
+      <b>✂ Ritaglia</b>
+      <div class="row ar" id="crop-ar"><button data-ar="0" class="on">Libero</button><button data-ar="1.7778">16:9</button><button data-ar="1.3333">4:3</button><button data-ar="1.5">3:2</button><button data-ar="1">1:1</button><button data-ar="0.5625">9:16</button></div>
+      <div class="mute" style="font-size:12px">Trascina il riquadro per spostarlo, i pallini per ridimensionarlo. 16:9 riempie lo schermo del video senza altri tagli.</div>
+      <div class="row"><button class="pri" id="crop-ok">✓ Applica ritaglio</button><button id="crop-cancel">Annulla</button></div>
+      <div class="row"><button id="crop-clear">🗑 Rimuovi ritaglio</button></div>
+     </div>
+     <div id="e-tools">
       <div class="row"><button id="e-rl">↺ Ruota -90°</button><button id="e-rr">↻ Ruota +90°</button></div>
+      <div class="row"><button id="e-crop">✂ Ritaglia…</button><span class="mute" id="e-cropinfo" style="font-size:12px"></span></div>
       <div class="row"><button id="e-auto">✨ Migliora (Auto)</button><button id="e-orig" title="Tieni premuto per confrontare">👁 Originale</button></div>
       <label class="chk mute"><input type="checkbox" id="e-noauto"> Nessun ritocco automatico</label>
       <div id="sliders"></div>
       <div class="row"><button id="e-reset">🔄 Ripristina foto originale</button></div>
-      <div class="mute" style="font-size:12px">Doppio clic su un cursore per azzerarlo. Tastiera: ← → naviga, Spazio includi/escludi, Esc chiudi.</div>
+      <div class="mute" style="font-size:12px">Doppio clic su un cursore per azzerarlo. Tastiera: ← → naviga, Spazio includi/escludi, Esc chiudi. Su tablet: scorri col dito sulla foto per passare alla successiva.</div>
+     </div>
     </div>
   </div>
 </div></div>
@@ -1521,7 +1550,8 @@ $("#btn-fit").onclick=()=>{
 };
 
 // ---------- griglia ----------
-const isEdited=e=>e.rotate_deg||Math.abs(e.straighten_deg-(e.auto_tilt_deg||0))>0.01||e.adj_auto===true||e.adj_auto===false||["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature"].some(k=>Math.abs(+e[k]||0)>0.001)||(e.user_edits||[]).length>0;
+const hasCrop=e=>Array.isArray(e.crop_rect)&&e.crop_rect.length===4;
+const isEdited=e=>e.rotate_deg||hasCrop(e)||Math.abs(e.straighten_deg-(e.auto_tilt_deg||0))>0.01||e.adj_auto===true||e.adj_auto===false||["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature"].some(k=>Math.abs(+e[k]||0)>0.001)||(e.user_edits||[]).length>0;
 function placeHtml(e){if(!e.city_name)return"";const t=(e.district?e.district+", ":"")+e.city_name;
   if(e.location_source==="dedotto_tempo")return `<span title="Luogo dedotto da un altro media vicino nel tempo (questo file non ha GPS)">≈ ${esc(t)}</span>`;
   return `<span title="${esc([e.subdivision,e.device,e.gps_accuracy_m?("precisione GPS ±"+Math.round(e.gps_accuracy_m)+" m"):""].filter(Boolean).join(" • "))}">${esc(t)}</span>`;}
@@ -1537,7 +1567,8 @@ function renderFilters(){
 }
 function editQuery(e,orig){
   if(orig)return "&orig=1";const p=new URLSearchParams();
-  EDIT_KEYS.forEach(k=>p.set(k,k==="adj_auto"?String(e.adj_auto):String(e[k]??0)));p.set("is_v1",e.is_v1?"1":"0");return "&"+p.toString();
+  EDIT_KEYS.forEach(k=>p.set(k,k==="adj_auto"?String(e.adj_auto):String(e[k]??0)));p.set("is_v1",e.is_v1?"1":"0");
+  if(hasCrop(e))p.set("crop_rect",e.crop_rect.join(","));return "&"+p.toString();
 }
 const thumbUrl=(e,size,orig)=>"/api/thumb?path="+encodeURIComponent(e.path)+"&size="+size+(e.kind==="photo"?editQuery(e,orig):"&t="+((+e.video_start||0)+0.5).toFixed(1));
 function noteHtml(e){
@@ -1672,9 +1703,9 @@ function buildSliders(){
 }
 const curLB=()=>S.lb.list[S.lb.idx];
 function openLB(e){S.lb.list=visible();S.lb.idx=S.lb.list.indexOf(e);if(S.lb.idx<0){S.lb.list=[e];S.lb.idx=0;}openModal("lightbox");showLB();}
-function closeLB(){closeModal("lightbox");const v=$("#lb-view video");if(v)v.pause();render();}
+function closeLB(){endCrop(false);closeModal("lightbox");const v=$("#lb-view video");if(v)v.pause();render();}
 function showLB(){
-  const e=curLB();if(!e)return;const view=$("#lb-view");view.querySelectorAll("img,video,.mapth").forEach(n=>n.remove());
+  endCrop(false);const e=curLB();if(!e)return;const view=$("#lb-view");view.querySelectorAll("img,video,.mapth").forEach(n=>n.remove());
   if(e.kind==="photo"){const img=document.createElement("img");img.id="lb-img";img.src=thumbUrl(e,1600);img.onload=()=>$("#lb-spin").style.display="none";view.prepend(img);$("#lb-spin").style.display="block";}
   else if(e.kind==="video"){const v=document.createElement("video");v.controls=true;v.autoplay=true;v.src="/api/video?path="+encodeURIComponent(e.path)+"#t="+(+e.video_start||0);view.prepend(v);}
   else{const d=document.createElement("div");d.className="mapth";d.style.minHeight="50vh";d.innerHTML=`<div style="font-size:48px">🗺</div><div>${esc(e.location_name)}</div><div>${Math.round(e.distance_km||0).toLocaleString("it-IT")} km</div>`;view.prepend(d);showMapPreview(e);}
@@ -1684,34 +1715,126 @@ function showLB(){
 function syncLB(){
   const e=curLB();if(!e)return;syncFilterCache();$("#lb-name").textContent=(e.rel_path||e.location_name)+`  (${S.lb.idx+1}/${S.lb.list.length})`;
   const why=filterReason(e);
+  const inc=inVideo(e),ib=$("#lb-inc"),is=$("#lb-incside");
+  ib.className=inc?"on":why&&e.include?"flt":"off";ib.textContent=inc?"✓ Nel video":why&&e.include?"⛔ Fuori filtro":"✕ Esclusa";
+  is.className="grow "+(inc?"on":"off");is.textContent=inc?"✕ Escludi dal video":why&&e.include?"＋ Forza nel video":"＋ Includi nel video";
   $("#lb-status").innerHTML=why&&e.include?`<span class="badge warn" title="${esc(why)}">⛔ FUORI FILTRO: ${esc(why)}</span>`:e.include?`<span class="badge ok">✓ NEL VIDEO</span>`:`<span class="badge warn">✕ ESCLUSA</span>`;
   $("#lb-info").innerHTML=esc([e.location_name,e.timestamp&&e.timestamp.replace("T"," "),e.kind!=="map"?"📷 "+(e.device||e._dev||"fotocamera: …"):"",e.kind==="photo"?`qualità ${(+e.quality_score||0).toFixed(2)} • nitidezza ${(+e.sharpness||0).toFixed(2)} • esposizione ${(+e.exposure||0).toFixed(2)}`:"",e.face_count?`volti ${e.face_count} • sorriso ${(+e.smile_score).toFixed(2)}`:"",e.animal_prob>=0.2?`animale ${(+e.animal_prob).toFixed(2)}`:"",e.auto_tilt_deg?`inclinazione stimata ${(+e.auto_tilt_deg).toFixed(1)}°`:"",e.ai_note,e.note].filter(Boolean).join("\n")).replace(/\n/g,"<br>");
   if(e.kind!=="map"&&!e.device&&e._dev===undefined){e._dev="";api("/api/camera?path="+encodeURIComponent(e.path)).then(j=>{e._dev=j.device||"fotocamera sconosciuta";if(curLB()===e)syncLB();}).catch(()=>{e._dev="fotocamera sconosciuta";});}
   syncTime(e);
   if(e.kind!=="photo")return;
   SLIDERS.forEach(([k,,,,,u])=>{$("#s-"+k).value=+e[k]||0;$("#v-"+k).textContent=(+e[k]||0).toFixed(k==="straighten_deg"?1:2)+u;});
+  $("#e-cropinfo").textContent=hasCrop(e)?"ritaglio attivo":"";$("#e-crop").classList.toggle("pri",hasCrop(e));
   $("#e-auto").classList.toggle("pri",e.adj_auto===true);$("#e-noauto").checked=e.adj_auto===false;
 }
-function lbPreviewSoon(){clearTimeout(S._lp);S._lp=setTimeout(()=>{const e=curLB();const img=$("#lb-img");if(!e||!img)return;$("#lb-spin").style.display="block";img.src=thumbUrl(e,1600);},140);}
+function lbPreviewSoon(){clearTimeout(S._lp);S._lp=setTimeout(()=>{const e=curLB();const img=$("#lb-img");if(!e||!img)return;$("#lb-spin").style.display="block";img.src=thumbUrl(e,1600)+(S.crop?"&nocrop=1":"");},140);}
 function lbEdit(fn){const e=curLB();if(!e||e.kind!=="photo")return;fn(e);syncLB();lbPreviewSoon();markDirty();}
-$("#e-rl").onclick=()=>lbEdit(e=>{e.rotate_deg=((+e.rotate_deg||0)+270)%360;addEdit(e,"rotate_deg");});
-$("#e-rr").onclick=()=>lbEdit(e=>{e.rotate_deg=((+e.rotate_deg||0)+90)%360;addEdit(e,"rotate_deg");});
+function dropCropOnRotate(e){if(hasCrop(e)){e.crop_rect=null;addEdit(e,"crop_rect");toast("Ritaglio rimosso: dopo la rotazione rifallo con ✂ Ritaglia.",4500);}}
+$("#e-rl").onclick=()=>lbEdit(e=>{e.rotate_deg=((+e.rotate_deg||0)+270)%360;addEdit(e,"rotate_deg");dropCropOnRotate(e);});
+$("#e-rr").onclick=()=>lbEdit(e=>{e.rotate_deg=((+e.rotate_deg||0)+90)%360;addEdit(e,"rotate_deg");dropCropOnRotate(e);});
 $("#e-auto").onclick=()=>lbEdit(e=>{e.adj_auto=e.adj_auto===true?null:true;addEdit(e,"adj_auto");});
 $("#e-noauto").onchange=ev=>lbEdit(e=>{e.adj_auto=ev.target.checked?false:null;addEdit(e,"adj_auto");});
-$("#e-reset").onclick=()=>lbEdit(e=>{e.rotate_deg=0;e.straighten_deg=0;e.adj_auto=null;["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature"].forEach(k=>e[k]=0);EDIT_KEYS.forEach(k=>addEdit(e,k));});
+$("#e-reset").onclick=()=>lbEdit(e=>{e.rotate_deg=0;e.straighten_deg=0;e.adj_auto=null;["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature"].forEach(k=>e[k]=0);EDIT_KEYS.forEach(k=>addEdit(e,k));e.crop_rect=null;addEdit(e,"crop_rect");});
 const origBtn=$("#e-orig");
 const showOrig=on=>{const e=curLB(),img=$("#lb-img");if(e&&img)img.src=thumbUrl(e,1600,on);};
 origBtn.addEventListener("mousedown",()=>showOrig(true));origBtn.addEventListener("touchstart",ev=>{ev.preventDefault();showOrig(true);});
 ["mouseup","mouseleave","touchend"].forEach(n=>origBtn.addEventListener(n,()=>showOrig(false)));
 $("#lb-prev").onclick=()=>{if(S.lb.idx>0){S.lb.idx--;showLB();}};
 $("#lb-next").onclick=()=>{if(S.lb.idx<S.lb.list.length-1){S.lb.idx++;showLB();}};
+function lbToggleInclude(){const e=curLB();if(!e)return;setInclude(e,!inVideo(e));markDirty();syncLB();}
+$("#lb-inc").onclick=ev=>{ev.stopPropagation();lbToggleInclude();};
+$("#lb-incside").onclick=()=>lbToggleInclude();
+// scorrimento col dito (tablet/telefono) per passare alla foto precedente/successiva
+(()=>{let sx=null,sy=0;const v=$("#lb-view");
+  v.addEventListener("touchstart",ev=>{if(S.crop||ev.touches.length!==1||ev.target.tagName==="VIDEO"||ev.target.tagName==="BUTTON"){sx=null;return;}sx=ev.touches[0].clientX;sy=ev.touches[0].clientY;},{passive:true});
+  v.addEventListener("touchend",ev=>{if(sx===null||S.crop)return;const t=ev.changedTouches[0];const dx=t.clientX-sx,dy=t.clientY-sy;sx=null;
+    if(Math.abs(dx)>70&&Math.abs(dy)<Math.abs(dx)*0.6){(dx<0?$("#lb-next"):$("#lb-prev")).click();}},{passive:true});})();
+
+// ---------- ritaglio (crop) non distruttivo ----------
+const clamp=(v,a,b)=>Math.min(Math.max(v,a),b);
+function cropK(){const img=$("#lb-img");const ar=S.crop&&S.crop.ar;if(!img||!ar||!img.naturalWidth)return 0;return img.naturalWidth/(img.naturalHeight*ar);} // h = w*k (coordinate normalizzate)
+function cropMaxCentered(k,cx=0.5,cy=0.5){let w=1,h=k;if(h>1){h=1;w=1/k;}
+  return [clamp(cx-w/2,0,1-w),clamp(cy-h/2,0,1-h),w,h];}
+function startCrop(){
+  const e=curLB(),img=$("#lb-img");if(!e||e.kind!=="photo"||!img)return;
+  S.crop={r:hasCrop(e)?e.crop_rect.slice():[0,0,1,1],ar:0};
+  $("#e-tools").style.display="none";$("#crop-bar").style.display="flex";
+  document.querySelectorAll("#crop-ar button").forEach(b=>b.classList.toggle("on",b.dataset.ar==="0"));
+  $("#lb-prev").style.display=$("#lb-next").style.display="none";
+  const layer=document.createElement("div");layer.id="crop-layer";
+  layer.innerHTML='<div id="crop-shade"><div id="crop-box"></div></div><div id="crop-frame">'+["nw","n","ne","e","se","s","sw","w"].map(d=>`<div class="h" data-d="${d}"></div>`).join("")+"</div>";
+  $("#lb-view").appendChild(layer);
+  img.addEventListener("load",layoutCrop);
+  $("#lb-spin").style.display="block";img.src=thumbUrl(e,1600)+"&nocrop=1";
+  if(img.complete)layoutCrop();
+  layer.addEventListener("pointerdown",cropPointerDown);
+}
+function endCrop(apply){
+  if(!S.crop)return;const e=curLB(),c=S.crop;S.crop=null;
+  const layer=$("#crop-layer");if(layer)layer.remove();const img=$("#lb-img");if(img)img.removeEventListener("load",layoutCrop);
+  $("#crop-bar").style.display="none";$("#e-tools").style.display="block";$("#lb-prev").style.display=$("#lb-next").style.display="";
+  if(!e||e.kind!=="photo")return;
+  if(apply!==false){
+    const r=apply==="clear"?null:c.r;const full=!r||(r[0]<=0.001&&r[1]<=0.001&&r[2]>=0.998&&r[3]>=0.998);
+    e.crop_rect=full?null:r.map(v=>Math.round(v*1e5)/1e5);addEdit(e,"crop_rect");markDirty();
+    toast(full?"Ritaglio rimosso.":"Ritaglio applicato (anche nel video).");
+  }
+  syncLB();lbPreviewSoon();
+}
+function layoutCrop(){
+  const img=$("#lb-img"),layer=$("#crop-layer");if(!img||!layer||!S.crop)return;
+  layer.style.left=img.offsetLeft+"px";layer.style.top=img.offsetTop+"px";layer.style.width=img.offsetWidth+"px";layer.style.height=img.offsetHeight+"px";
+  drawCrop();
+}
+function drawCrop(){
+  const b=$("#crop-frame");if(!b||!S.crop)return;const [x,y,w,h]=S.crop.r;
+  const st={left:x*100+"%",top:y*100+"%",width:w*100+"%",height:h*100+"%"};Object.assign(b.style,st);Object.assign($("#crop-box").style,st);
+  const pos={nw:[0,0],n:[50,0],ne:[100,0],e:[100,50],se:[100,100],s:[50,100],sw:[0,100],w:[0,50]};
+  b.querySelectorAll(".h").forEach(hd=>{const [l,t]=pos[hd.dataset.d];hd.style.left=l+"%";hd.style.top=t+"%";
+    hd.style.display=S.crop.ar&&hd.dataset.d.length===1?"none":"";});
+}
+function cropLock(r,m,r0){
+  const k=cropK();if(!k)return r;let [x,y,w,h]=r;
+  const ax=m.includes("w")?r0[0]+r0[2]:m.includes("e")?r0[0]:r0[0]+r0[2]/2;
+  const ay=m.includes("n")?r0[1]+r0[3]:m.includes("s")?r0[1]:r0[1]+r0[3]/2;
+  if(m==="n"||m==="s")w=h/k;else if(m==="e"||m==="w")h=w*k;else if(h>w*k)w=h/k;else h=w*k;
+  const maxW=m.includes("w")?ax:m.includes("e")?1-ax:2*Math.min(ax,1-ax);
+  const maxH=m.includes("n")?ay:m.includes("s")?1-ay:2*Math.min(ay,1-ay);
+  if(w>maxW){w=maxW;h=w*k;}if(h>maxH){h=maxH;w=h/k;}
+  x=m.includes("w")?ax-w:m.includes("e")?ax:ax-w/2;y=m.includes("n")?ay-h:m.includes("s")?ay:ay-h/2;
+  return [x,y,w,h];
+}
+function cropPointerDown(ev){
+  if(!S.crop)return;const t=ev.target;const mode=t.classList.contains("h")?t.dataset.d:t.id==="crop-frame"?"move":null;if(!mode)return;
+  ev.preventDefault();const layer=$("#crop-layer");const W=layer.offsetWidth,H=layer.offsetHeight;
+  const st={mode,r0:S.crop.r.slice(),x:ev.clientX,y:ev.clientY};
+  try{layer.setPointerCapture(ev.pointerId);}catch(_){}
+  const move=e2=>{const dx=(e2.clientX-st.x)/W,dy=(e2.clientY-st.y)/H;let [x,y,w,h]=st.r0;const m=st.mode;
+    if(m==="move"){S.crop.r=[clamp(x+dx,0,1-w),clamp(y+dy,0,1-h),w,h];drawCrop();return;}
+    let x1=x+w,y1=y+h;const MIN=0.05;
+    if(m.includes("w"))x=clamp(x+dx,0,x1-MIN);if(m.includes("e"))x1=clamp(x1+dx,x+MIN,1);
+    if(m.includes("n"))y=clamp(y+dy,0,y1-MIN);if(m.includes("s"))y1=clamp(y1+dy,y+MIN,1);
+    let r=[x,y,x1-x,y1-y];if(S.crop.ar)r=cropLock(r,m,st.r0);S.crop.r=r;drawCrop();};
+  const up=()=>{layer.removeEventListener("pointermove",move);layer.removeEventListener("pointerup",up);layer.removeEventListener("pointercancel",up);};
+  layer.addEventListener("pointermove",move);layer.addEventListener("pointerup",up);layer.addEventListener("pointercancel",up);
+}
+$("#e-crop").onclick=startCrop;
+$("#crop-ok").onclick=()=>endCrop(true);
+$("#crop-cancel").onclick=()=>endCrop(false);
+$("#crop-clear").onclick=()=>endCrop("clear");
+document.querySelectorAll("#crop-ar button").forEach(b=>b.onclick=()=>{if(!S.crop)return;
+  document.querySelectorAll("#crop-ar button").forEach(x=>x.classList.toggle("on",x===b));S.crop.ar=+b.dataset.ar||0;
+  const k=cropK();if(k){const r=S.crop.r;S.crop.r=cropMaxCentered(k,r[0]+r[2]/2,r[1]+r[3]/2);}drawCrop();});
+window.addEventListener("resize",()=>{if(S.crop)layoutCrop();});
+
 document.addEventListener("keydown",ev=>{
   if(!$("#lightbox").classList.contains("show")){if(ev.key==="Escape")document.querySelectorAll(".modal.show").forEach(m=>m.classList.remove("show"));return;}
   if(ev.target.tagName==="INPUT"&&["text","datetime-local","number"].includes(ev.target.type))return;
   if(ev.target.tagName==="SELECT"||ev.target.tagName==="SUMMARY")return;
+  if(S.crop){if(ev.key==="Escape"){ev.preventDefault();endCrop(false);}else if(ev.key==="Enter"){ev.preventDefault();endCrop(true);}return;}
   if(ev.key==="ArrowLeft"){ev.preventDefault();$("#lb-prev").click();}
   else if(ev.key==="ArrowRight"){ev.preventDefault();$("#lb-next").click();}
-  else if(ev.key===" "){ev.preventDefault();const e=curLB();if(e){setInclude(e,!inVideo(e));markDirty();syncLB();}}
+  else if(ev.key===" "){ev.preventDefault();lbToggleInclude();}
   else if(ev.key==="Escape"){closeLB();}
 });
 

@@ -566,6 +566,50 @@ def test_web_thumb_with_edits_and_save(server):
     assert json.loads((wd / "estate.json").read_text())["title"] == "Nuovo"
 
 
+def test_crop_rect_normalize_and_apply():
+    assert mv.normalize_crop_rect(None) is None
+    assert mv.normalize_crop_rect([0, 0, 1, 1]) is None  # tutta la foto = nessun ritaglio
+    assert mv.normalize_crop_rect("0.1,0.2,0.5,0.4") == [0.1, 0.2, 0.5, 0.4]
+    assert mv.normalize_crop_rect("x,y") is None and mv.normalize_crop_rect("0") is None
+    r = mv.normalize_crop_rect([0.8, -1, 0.9, 2])
+    assert r[0] + r[2] <= 1.0 + 1e-9 and r[1] == 0.0 and r[3] <= 1.0
+    img = np.zeros((400, 600, 3), np.uint8)
+    out, fc, fb = mv.apply_photo_edits_and_enhance(img, {"crop_rect": [0.25, 0.25, 0.5, 0.5], "adj_auto": False}, [0.5, 0.5],
+                                                   [0.4, 0.4, 0.2, 0.2], is_v1=True)
+    assert out.shape[:2] == (200, 300)
+    assert fc == pytest.approx([0.5, 0.5]) and fb == pytest.approx([0.3, 0.3, 0.4, 0.4])
+    out2, fc2, _ = mv.apply_photo_edits_and_enhance(img, {"crop_rect": [0.0, 0.0, 0.3, 0.3], "adj_auto": False}, [0.9, 0.9],
+                                                    None, is_v1=True)
+    assert out2.shape[:2] == (120, 180) and fc2 is None  # volto fuori dal ritaglio
+    out3, _, _ = mv.apply_photo_edits_and_enhance(img, {"crop_rect": [0.25, 0.25, 0.5, 0.5], "adj_auto": False}, None, None,
+                                                  is_v1=True, crop=False)
+    assert out3.shape[:2] == (400, 600)
+    e = mv.TimelineEntry.from_dict({"path": "/x.jpg", "crop_rect": [0, 0, 1, 1]})
+    assert e.crop_rect is None
+    e = mv.TimelineEntry.from_dict({"path": "/x.jpg", "crop_rect": [0.1, 0.1, 0.5, 0.5]})
+    assert e.to_dict()["crop_rect"] == [0.1, 0.1, 0.5, 0.5]
+
+
+def test_web_thumb_crop_and_nocrop(server):
+    base, _, media = server
+    from PIL import Image
+    import io
+    p = urllib.request.quote(str(media / "foto.jpg"))
+    full = Image.open(io.BytesIO(_get(base + f"/api/thumb?path={p}&size=400&adj_auto=false")[2]))
+    st, _, body = _get(base + f"/api/thumb?path={p}&size=400&adj_auto=false&crop_rect=0,0,0.5,1")
+    crop = Image.open(io.BytesIO(body))
+    assert st == 200 and abs(crop.size[0] - full.size[0] / 2) <= 2 and crop.size[1] == full.size[1]
+    nocrop = Image.open(io.BytesIO(_get(base + f"/api/thumb?path={p}&size=400&adj_auto=false&crop_rect=0,0,0.5,1&nocrop=1")[2]))
+    assert nocrop.size == full.size
+
+
+def test_web_index_has_include_button_and_crop(server):
+    base, _, _ = server
+    html = _get(base + "/")[2].decode()
+    for s in ('id="lb-inc"', 'id="lb-incside"', "✂ Ritaglia", 'id="crop-ok"', "Rimuovi ritaglio", "nocrop=1", "crop_rect"):
+        assert s in html, s
+
+
 # -----------------------------------------------------------------------------
 #  7. End-to-end offline: analisi -> manifest -> anteprima MP4 con capitoli
 # -----------------------------------------------------------------------------
