@@ -1047,3 +1047,35 @@ def test_web_index_has_media_folder_options(server):
     html = _get(base + "/")[2].decode()
     for s in ('id="b-rec"', 'id="b-noraw"', 'id="n-rec"', 'id="f-noraw"', "Includi sottocartelle", "Escludi RAW"):
         assert s in html, s
+
+
+def test_place_names_in_latin_script(tmp_path):
+    import sqlite3
+    assert mv._is_latin("Città di Castello") and mv._is_latin("Łódź") and not mv._is_latin("አዲስ አበባ")
+    assert not mv._is_latin("Αθήνα") and not mv._is_latin("東京")
+    # Nominatim senza nome italiano: i campi in amarico vengono scartati, il POI usa name:en
+    amh = {"category": "tourism", "type": "museum", "name": "ብሔራዊ ሙዚየም",
+           "namedetails": {"name": "ብሔራዊ ሙዚየም", "name:en": "National Museum of Ethiopia"},
+           "address": {"suburb": "አራዳ", "city": "አዲስ አበባ", "country": "ኢትዮጵያ", "country_code": "et"}}
+    r = mv.parse_nominatim_reverse(amh)
+    assert r["city"] == "" and r["district"] == "" and r["country"] == "" and r["cc"] == "ET"
+    assert r["poi"] == "National Museum of Ethiopia"
+    db = sqlite3.connect(str(tmp_path / "geonames_it.sqlite"))
+    db.execute("CREATE TABLE places (id INTEGER PRIMARY KEY, name TEXT, name_it TEXT, lat REAL, lon REAL, fcode TEXT, cc TEXT, admin1 TEXT, pop INTEGER)")
+    db.execute("INSERT INTO places VALUES (1, 'Addis Ababa', 'Addis Abeba', 9.025, 38.7469, 'PPLC', 'ET', '44', 2757729)")
+    db.commit()
+    db.close()
+    geo = mv.LocalItalianGeoDB(cache_dir=tmp_path, offline=True)
+    cache = sqlite3.connect(str(geo.poi_cache_path))
+    # vecchia risposta in cache con il nome in amarico: offline si ricade sul nome italiano GeoNames
+    cache.execute("INSERT INTO osm_rev VALUES (?,?,?)", (geo._rev_cell(9.03, 38.75), json.dumps(
+        {"poi": "", "district": "አራዳ", "subdivision": "", "city": "አዲስ አበባ", "country": "ኢትዮጵያ", "cc": "ET"}), "x"))
+    # risposta in inglese (accept-language it,en): il nome inglese diventa quello italiano GeoNames
+    cache.execute("INSERT INTO osm_rev VALUES (?,?,?)", (geo._rev_cell(9.01, 38.76), json.dumps(
+        {"poi": "", "district": "Bole", "subdivision": "", "city": "Addis Ababa", "country": "Ethiopia", "cc": "ET"}), "x"))
+    cache.commit()
+    cache.close()
+    r = geo.lookup(9.03, 38.75)
+    assert r["city_name"] == "Addis Abeba" and r["location_name"] == "Addis Abeba, Etiopia", r
+    r = geo.lookup(9.01, 38.76)
+    assert r["location_name"] == "Bole, Addis Abeba, Etiopia", r

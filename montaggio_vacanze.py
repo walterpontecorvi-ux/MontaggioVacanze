@@ -38,6 +38,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import wave
@@ -85,7 +86,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.9.0"
+APP_VERSION = "5.9.1"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -2266,7 +2267,7 @@ class LocalItalianGeoDB:
     def _load_tree(self) -> None:
         from scipy.spatial import cKDTree
         db = sqlite3.connect(str(self.db_path))
-        rows = db.execute("SELECT id, COALESCE(name_it, name), lat, lon, fcode, cc, pop FROM places").fetchall()
+        rows = db.execute("SELECT id, COALESCE(name_it, name), lat, lon, fcode, cc, pop, name FROM places").fetchall()
         db.close()
         arr = np.array([(r[2], r[3]) for r in rows], dtype=np.float64)
         self.tree = cKDTree(latlon_to_xyz(arr[:, 0], arr[:, 1]))
@@ -2295,7 +2296,7 @@ class LocalItalianGeoDB:
         best_i, best_d = max(cands, key=lambda c: (math.log10(float(self.pop[c[0]]) + 10.0) - 1.5 * c[1], -c[1]))
         r = self.rows[best_i]
         return {"id": r[0], "name": r[1], "lat": r[2], "lon": r[3], "fcode": r[4], "cc": r[5], "pop": r[6],
-                "dist_km": best_d, "country": self.country_it(r[5])}
+                "dist_km": best_d, "country": self.country_it(r[5]), "name_orig": r[7] if len(r) > 7 else r[1]}
 
     def nearest_district(self, lat: float, lon: float, max_km: float = 1.2) -> Optional[str]:
         """Quartiere GeoNames (PPLX = sezione di localita') piu' vicino entro max_km: fallback offline."""
@@ -2354,7 +2355,11 @@ class LocalItalianGeoDB:
             row = db.execute("SELECT data FROM osm_rev WHERE cell=?", (cell,)).fetchone()
             db.close()
             if row is not None:
-                return json.loads(row[0]) if row[0] else None
+                cached = json.loads(row[0]) if row[0] else None
+                # risposte salvate da versioni precedenti con nomi in alfabeti non latini (es. amarico):
+                # si richiedono di nuovo a Nominatim; offline si tengono solo i campi in caratteri latini
+                if not cached or self.offline or not _has_non_latin_fields(cached):
+                    return _latin_only_fields(cached) if cached else None
         except Exception:
             pass
         if self.offline:
@@ -2369,10 +2374,10 @@ class LocalItalianGeoDB:
                 time.sleep(wait)
             self._last_osm = time.time()
         url = ("https://nominatim.openstreetmap.org/reverse?" + urllib.parse.urlencode(
-            {"format": "jsonv2", "lat": f"{lat:.6f}", "lon": f"{lon:.6f}", "zoom": 18, "accept-language": "it",
+            {"format": "jsonv2", "lat": f"{lat:.6f}", "lon": f"{lon:.6f}", "zoom": 18, "accept-language": NOMINATIM_LANGS,
              "namedetails": 1, "addressdetails": 1}))
         try:
-            data = json.loads(http_get(url, timeout=12, headers={"Accept-Language": "it"}).decode("utf-8"))
+            data = json.loads(http_get(url, timeout=12, headers={"Accept-Language": NOMINATIM_LANGS}).decode("utf-8"))
             self._osm_fail = 0
         except Exception as e:
             self._osm_fail += 1
@@ -2507,6 +2512,11 @@ class LocalItalianGeoDB:
                     "district": "", "subdivision": ""}
         if osm and osm.get("city"):
             city_name = osm["city"]
+            # se OSM non ha il nome italiano risponde in inglese ("Addis Ababa"): se coincide con il nome
+            # internazionale della localita' GeoNames vicina si usa il suo nome italiano ("Addis Abeba")
+            if (city is not None and city["dist_km"] < 30.0 and city.get("name_orig")
+                    and _same_name(city_name, city["name_orig"]) and _is_latin(city["name"])):
+                city_name = city["name"]
             cc = (osm.get("cc") or (city or {}).get("cc") or "").upper()
             country = self.country_it(cc) if cc else (osm.get("country") or (city or {}).get("country", ""))
         else:
@@ -2531,6 +2541,37 @@ class LocalItalianGeoDB:
                 "subdivision": subdivision}
 
 
+NOMINATIM_LANGS = "it,en"  # italiano; se manca, inglese (sempre in caratteri latini) invece del nome locale
+
+
+def _is_latin(s: Optional[str]) -> bool:
+    """True se tutte le lettere del testo sono dell'alfabeto latino (accenti compresi)."""
+    for ch in s or "":
+        if ch.isalpha():
+            try:
+                if "LATIN" not in unicodedata.name(ch):
+                    return False
+            except ValueError:
+                return False
+    return True
+
+
+_PLACE_TEXT_FIELDS = ("poi", "district", "subdivision", "city")
+
+
+def _has_non_latin_fields(d: Mapping[str, Any]) -> bool:
+    return any(not _is_latin(d.get(k) or "") for k in _PLACE_TEXT_FIELDS)
+
+
+def _latin_only_fields(d: Mapping[str, Any]) -> Dict[str, Any]:
+    """Svuota i campi di luogo non in caratteri latini (il comune ricade poi sul nome GeoNames)."""
+    out = dict(d)
+    for k in _PLACE_TEXT_FIELDS + ("country",):
+        if not _is_latin(out.get(k) or ""):
+            out[k] = ""
+    return out
+
+
 def _same_name(a: Optional[str], b: Optional[str]) -> bool:
     return bool(a) and bool(b) and a.strip().lower() == b.strip().lower()
 
@@ -2547,7 +2588,7 @@ def parse_nominatim_reverse(data: Mapping[str, Any], lat: Optional[float] = None
     - municipio/circoscrizione: city_district > borough; un 'suburb' chiamato "Municipio ..." viene spostato qui
     - POI solo se turistico e se il punto cade dentro (o a < 150 m da) l'oggetto restituito
     """
-    addr = dict(data.get("address") or {})
+    addr = {k: v for k, v in dict(data.get("address") or {}).items() if isinstance(v, str) and _is_latin(v)}
     city = next((addr[k] for k in ("city", "town", "village", "municipality") if addr.get(k)), "")
     sub_cands = [addr[k] for k in ("city_district", "borough") if addr.get(k)]
     dist_cands = [addr[k] for k in ("suburb", "quarter", "neighbourhood", "hamlet", "city_block") if addr.get(k)]
@@ -2562,7 +2603,10 @@ def parse_nominatim_reverse(data: Mapping[str, Any], lat: Optional[float] = None
         city = addr.get("county") or ""
     cat = (data.get("category") or data.get("class") or "").lower()
     typ = (data.get("type") or "").lower()
-    nm = ((data.get("namedetails") or {}).get("name:it") or data.get("name") or "").strip()
+    nd = data.get("namedetails") or {}
+    nm = next((str(n).strip() for n in (nd.get("name:it"), data.get("name"), nd.get("name:en"), nd.get("int_name"),
+                                         nd.get("name:latin"), nd.get("name"))
+               if n and str(n).strip() and _is_latin(str(n))), "")
     poi = ""
     if (nm and (cat in ("tourism", "natural", "historic", "leisure") or typ in TOURIST_OSM_TYPES)
             and typ not in ACCOMMODATION_OSM_TYPES and not is_accommodation_name(nm)):
@@ -2582,7 +2626,7 @@ def parse_nominatim_reverse(data: Mapping[str, Any], lat: Optional[float] = None
         if near and not _same_name(nm, city) and not _same_name(nm, district):
             poi = nm
     return {"poi": poi, "district": district, "subdivision": subdivision, "city": city,
-            "country": addr.get("country") or "", "cc": (addr.get("country_code") or "").upper()}
+            "country": addr.get("country") or "", "cc": (str((data.get("address") or {}).get("country_code") or "")).upper()}
 
 # =============================================================================
 #  Analisi AI: visi sorridenti (YuNet), animali (MobileNetV2), qualita'
