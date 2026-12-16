@@ -85,7 +85,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.8.2"
+APP_VERSION = "5.9.0"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -1060,7 +1060,54 @@ def ellipsize(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
 #  Modello dati
 # =============================================================================
 EDIT_FIELDS = ("rotate_deg", "straighten_deg", "adj_auto", "adj_shadows", "adj_exposure",
-               "adj_contrast", "adj_saturation", "adj_temperature")
+               "adj_contrast", "adj_saturation", "adj_temperature", "crop_rect")
+
+
+def normalize_crop_rect(v: Any) -> Optional[List[float]]:
+    """Ritaglio manuale [x, y, w, h] normalizzato 0..1 (sull'immagine gia' ruotata e raddrizzata).
+
+    Accetta lista/tupla o stringa "x,y,w,h"; ritorna None se assente, non valido o se copre tutta la foto.
+    """
+    if v is None or v == "" or v is False:
+        return None
+    try:
+        if isinstance(v, str):
+            v = [p for p in v.replace(";", ",").split(",") if p.strip()]
+        x, y, w, h = [float(t) for t in list(v)[:4]]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(t) for t in (x, y, w, h)):
+        return None
+    x, y = min(max(x, 0.0), 0.98), min(max(y, 0.0), 0.98)
+    w, h = min(max(w, 0.02), 1.0 - x), min(max(h, 0.02), 1.0 - y)
+    if x <= 0.001 and y <= 0.001 and w >= 0.998 and h >= 0.998:
+        return None
+    return [round(x, 5), round(y, 5), round(w, 5), round(h, 5)]
+
+
+def crop_normalized(img: np.ndarray, rect: Optional[Sequence[float]], face_center=None, face_box=None):
+    """Applica il ritaglio normalizzato rect e aggiorna le coordinate normalizzate dei volti."""
+    r = normalize_crop_rect(rect)
+    if r is None:
+        return img, face_center, face_box
+    h, w = img.shape[:2]
+    x0, y0 = int(round(r[0] * w)), int(round(r[1] * h))
+    x1, y1 = int(round((r[0] + r[2]) * w)), int(round((r[1] + r[3]) * h))
+    x1, y1 = max(x0 + 2, min(w, x1)), max(y0 + 2, min(h, y1))
+    out = np.ascontiguousarray(img[y0:y1, x0:x1])
+    cw, ch = (x1 - x0) / w, (y1 - y0) / h
+    rx, ry = x0 / w, y0 / h
+    fc = None
+    if face_center is not None:
+        cx, cy = (float(face_center[0]) - rx) / cw, (float(face_center[1]) - ry) / ch
+        fc = [cx, cy] if 0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0 else None
+    fb = None
+    if face_box is not None and fc is not None:
+        bx, by, bw, bh = [float(t) for t in face_box]
+        nx0, ny0 = max(0.0, (bx - rx) / cw), max(0.0, (by - ry) / ch)
+        nx1, ny1 = min(1.0, (bx + bw - rx) / cw), min(1.0, (by + bh - ry) / ch)
+        fb = [nx0, ny0, nx1 - nx0, ny1 - ny0] if nx1 > nx0 and ny1 > ny0 else None
+    return out, fc, fb
 
 
 @dataclass
@@ -1120,6 +1167,7 @@ class TimelineEntry:
     adj_contrast: float = 0.0
     adj_saturation: float = 0.0
     adj_temperature: float = 0.0
+    crop_rect: Optional[List[float]] = None  # ritaglio manuale [x, y, w, h] normalizzato, dopo rotazione/raddrizzamento
     # mappe
     map_from: Optional[Dict[str, Any]] = None
     map_to: Optional[Dict[str, Any]] = None
@@ -1162,6 +1210,7 @@ class TimelineEntry:
         for k in ("adj_exposure", "adj_contrast", "adj_saturation", "adj_temperature"):
             setattr(e, k, float(np.clip(getattr(e, k), -1.0, 1.0)))
         e.straighten_deg = float(np.clip(e.straighten_deg, -15.0, 15.0))
+        e.crop_rect = normalize_crop_rect(e.crop_rect)
         if e.adj_auto not in (None, True, False):
             e.adj_auto = bool(e.adj_auto)
         return e
@@ -1409,11 +1458,11 @@ def apply_shadows_curve(f: np.ndarray, amount: float) -> np.ndarray:
 
 
 def apply_photo_edits_and_enhance(img: np.ndarray, edits: Any = None, face_center=None, face_box=None,
-                                  is_v1: Optional[bool] = None, straighten: bool = True):
+                                  is_v1: Optional[bool] = None, straighten: bool = True, crop: bool = True):
     """Applica in modo non distruttivo i parametri del manifest (stesso codice per render e web app).
 
     Ordine: rotate_deg (90/180/270 + coordinate volti) -> straighten_deg (ritaglio sicuro) ->
-    miglioramento automatico (adj_auto) -> ombre -> esposizione -> contrasto -> saturazione -> temperatura.
+    crop_rect (ritaglio manuale) -> miglioramento automatico (adj_auto) -> ombre -> esposizione -> contrasto -> saturazione -> temperatura.
     Ritorna (immagine RGB uint8, face_center, face_box) con coordinate normalizzate aggiornate.
     """
     if is_v1 is None:
@@ -1427,6 +1476,8 @@ def apply_photo_edits_and_enhance(img: np.ndarray, edits: Any = None, face_cente
     st = float(_get_edit(edits, "straighten_deg", 0.0) or 0.0)
     if straighten and abs(st) >= 0.05:
         out, fc, fb = rotate_and_crop_safe(out, st, fc, fb, return_coords=True)
+    if crop:
+        out, fc, fb = crop_normalized(out, _get_edit(edits, "crop_rect", None), fc, fb)
 
     auto = _get_edit(edits, "adj_auto", None)
     sh = float(_get_edit(edits, "adj_shadows", 0.0) or 0.0)

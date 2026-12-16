@@ -131,7 +131,9 @@ Tutte le opzioni: `python montaggio_vacanze.py --help`.
 - Griglia con barra `✓ NEL VIDEO` / `✕ ESCLUSA`, filtri con contatori, ricerca, azioni sui visibili, località e durata
   modificabili sul posto.
 - Lightbox con editor stile Shotwell (rotazioni, Auto, Originale tenendo premuto, cursori con doppio clic per azzerare,
-  Ripristina) e anteprima calcolata dal server con lo stesso codice del render. Tastiera: ← → Spazio Esc.
+  Ripristina, ✂ Ritaglia con proporzioni libere/16:9/4:3/3:2/1:1/9:16) e anteprima calcolata dal server con lo stesso
+  codice del render. Tastiera: ← → Spazio Esc. Su tablet: pulsante ✓ Nel video / ✕ Esclusa sopra la foto e scorrimento
+  col dito per cambiare foto.
 - **🕒 Data e ora** (v5.3): nel lightbox di foto e video si può scrivere l'orario giusto e scegliere **Solo questo file**
   oppure **Tutta la fotocamera** (sposta tutti i file di quel dispositivo della stessa differenza: utile quando
   l'orologio della fotocamera era sbagliato), oppure **⇠ Sposta prima / Sposta dopo ⇢** per cambiare posizione nella
