@@ -3998,23 +3998,26 @@ class OverlayCache:
         fs = max(14, int(h * 0.30))
         margin = int(W * 0.025)
         base_y = h - int(h * 0.22)
-        date_font = get_font(int(fs * 0.92), False)
-        dw, dh = text_size(d, when, date_font) if when else (0, 0)
+        # stesso font, corpo, colore e linea di base per localita' e data/ora
+        size, color, shadow = int(fs * 0.92), (245, 245, 245, 255), (0, 0, 0, 160)
+        font = get_font(size)
+        line_y = base_y - text_size(d, "00/00/0000  00:00", font)[1] + font.getmetrics()[0]
+        dw = text_size(d, when, font)[0] if when else 0
+
+        def put(x: int, text: str, f) -> None:
+            d.text((x + 2, line_y + 2), text, font=f, fill=shadow, anchor="ls")
+            d.text((x, line_y), text, font=f, fill=color, anchor="ls")
+
         if when:
-            d.text((W - margin - dw + 2, base_y - dh + 2), when, font=date_font, fill=(0, 0, 0, 160), anchor="la")
-            d.text((W - margin - dw, base_y - dh), when, font=date_font, fill=(245, 245, 245, 255), anchor="la")
+            put(W - margin - dw, when, font)
         if location:
             pin = draw_pin_icon(int(fs * 1.25))
             avail = W - 2 * margin - dw - pin.width - int(W * 0.05)
-            font = fit_text(d, location, avail, fs, True, min_size=max(12, fs // 2))
-            text = ellipsize(d, location, font, avail)
-            tw, th = text_size(d, text, font)
+            loc_font = fit_text(d, location, avail, size, min_size=max(12, fs // 2))  # si riduce solo se non ci sta
             px = margin
             py = base_y - pin.height + int(pin.height * 0.08)
             im.alpha_composite(pin, (px, max(0, py)))
-            tx = px + pin.width + int(fs * 0.35)
-            d.text((tx + 2, base_y - th + 2), text, font=font, fill=(0, 0, 0, 170))
-            d.text((tx, base_y - th), text, font=font, fill=(255, 255, 255, 255))
+            put(px + pin.width + int(fs * 0.35), ellipsize(d, location, loc_font, avail), loc_font)
         arr = np.asarray(im, dtype=np.float32)
         a_txt = arr[:, :, 3] / 255.0
         a = np.clip(alpha + a_txt * (1 - alpha), 0, 1)

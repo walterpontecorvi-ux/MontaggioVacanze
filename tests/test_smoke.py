@@ -1116,3 +1116,18 @@ def test_italian_names_from_osm_and_wikidata(tmp_path, monkeypatch):
     # seconda volta: tutto dalla cache permanente, nessuna richiesta
     geo2 = mv.LocalItalianGeoDB(cache_dir=tmp_path, offline=False, auto_download=False)
     assert geo2.lookup(12.605, 37.465, accuracy_m=10)["location_name"] == r["location_name"] and len(calls) == n
+
+
+def test_overlay_place_uses_same_font_as_date(monkeypatch):
+    drawn = []
+    real = mv.ImageDraw.ImageDraw.text
+
+    def spy(self, xy, text, *a, **k):
+        drawn.append((text, k["font"].getname(), k["font"].size, k["fill"], xy[1]))
+        return real(self, xy, text, *a, **k)
+
+    monkeypatch.setattr(mv.ImageDraw.ImageDraw, "text", spy)
+    place, when = "Trastevere, Roma, Italia", "23/12/2026  09:30"
+    mv.OverlayCache(1920, 1080).get(place, when)
+    style = {t: [d[1:] for d in drawn if d[0] == t] for t in (place, when)}
+    assert len(style[place]) == 2 and style[place] == style[when]
