@@ -140,6 +140,10 @@ subito prima dell'elemento che la seguiva.
   scartati, il POI prova `name:it` > name > `name:en` > `int_name` > `name:latin`; se il comune OSM coincide con il nome
   internazionale GeoNames (`places.name`) entro 30 km si usa `name_it` ("Addis Ababa" → "Addis Abeba"); le risposte
   in cache con nomi non latini vengono richieste di nuovo (offline: campi non latini svuotati, ripiego su GeoNames).
+- (v5.9.3) `italian_city_name(name, cc, lat, lon, gn_city)`: fuori dall'Italia, se il comune non e' gia' il `name_it`
+  GeoNames, reverse Nominatim zoom 10 poi 13 (`extratags=1`): l'oggetto con lo stesso nome (confronto senza accenti,
+  `_fold_name`) da' `name:it`, altrimenti l'etichetta `it` di Wikidata (`wbgetentities`, tag `wikidata`). I POI senza
+  `name:it` portano `poi_wd` e usano l'etichetta Wikidata. Tabella cache `it_names (k, name, ts)`, anche negativi.
 - `parse_nominatim_reverse(data, lat, lon)` restituisce `{poi, district, subdivision, city, country, cc}`:
   comune = city > town > village > municipality; quartiere = suburb > quarter > neighbourhood > hamlet (frazione) >
   city_block; municipio/circoscrizione = city_district > borough, e un suburb che si chiama "Municipio …",
@@ -212,7 +216,8 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
 - Tappe = città con almeno `--map-min-items` media (3); mappa animata tra tappe consecutive distanti almeno
   `--map-min-km` (30 km), con sagome dei Paesi Natural Earth se disponibili, linea animata, segnaposto, nomi e km
   (`--no-map` per disattivare). Le mappe sono elementi `kind="map"` del manifest.
-- Overlay su ogni media: luogo (con icona pin) + data in italiano.
+- Overlay su ogni media: luogo (con icona pin) + data in italiano. (v5.9.2) Luogo e data/ora hanno lo **stesso font**
+  (regolare, non grassetto), corpo, colore e linea di base; il luogo si rimpicciolisce solo se non ci sta in larghezza.
 - Slide finale con km percorsi, numero di tappe, foto e video.
 - Capitoli MP4 (FFMETADATA1) a ogni cambio di città + file `*_capitoli.txt` (`--no-chapters`).
 

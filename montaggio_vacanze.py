@@ -2330,6 +2330,7 @@ class LocalItalianGeoDB:
             db.execute("CREATE TABLE IF NOT EXISTS gn_poi (id INTEGER PRIMARY KEY, cc TEXT, name TEXT, lat REAL, lon REAL, fcode TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS gn_done (cc TEXT PRIMARY KEY)")
             db.execute("CREATE TABLE IF NOT EXISTS osm_rev (cell TEXT PRIMARY KEY, data TEXT, ts TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS it_names (k TEXT PRIMARY KEY, name TEXT, ts TEXT)")
             db.commit()
             db.close()
         except Exception as e:
@@ -2364,24 +2365,8 @@ class LocalItalianGeoDB:
             pass
         if self.offline:
             return None
-        if self._osm_fail >= 3:  # pausa di 2 minuti dopo 3 errori consecutivi, poi si riprova
-            if time.time() - self._last_osm < 120.0:
-                return None
-            self._osm_fail = 2
-        with self._lock:  # rate-limit 1 richiesta/s (policy Nominatim)
-            wait = 1.05 - (time.time() - self._last_osm)
-            if wait > 0:
-                time.sleep(wait)
-            self._last_osm = time.time()
-        url = ("https://nominatim.openstreetmap.org/reverse?" + urllib.parse.urlencode(
-            {"format": "jsonv2", "lat": f"{lat:.6f}", "lon": f"{lon:.6f}", "zoom": 18, "accept-language": NOMINATIM_LANGS,
-             "namedetails": 1, "addressdetails": 1}))
-        try:
-            data = json.loads(http_get(url, timeout=12, headers={"Accept-Language": NOMINATIM_LANGS}).decode("utf-8"))
-            self._osm_fail = 0
-        except Exception as e:
-            self._osm_fail += 1
-            LOG.debug("Nominatim non raggiungibile: %s", e)
+        data = self._nominatim_reverse(lat, lon, zoom=18, extratags=1)
+        if data is None:
             return None
         parsed = parse_nominatim_reverse(data, lat, lon) if isinstance(data, dict) and not data.get("error") else None
         try:
@@ -2393,6 +2378,117 @@ class LocalItalianGeoDB:
         except Exception:
             pass
         return parsed
+
+    def _remote_json(self, url: str, timeout: float = 12.0) -> Optional[Any]:
+        """GET JSON con rate limit 1 richiesta/s (policy Nominatim) e pausa di 2 minuti dopo 3 errori consecutivi."""
+        if self.offline:
+            return None
+        if self._osm_fail >= 3:
+            if time.time() - self._last_osm < 120.0:
+                return None
+            self._osm_fail = 2
+        with self._lock:
+            wait = 1.05 - (time.time() - self._last_osm)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_osm = time.time()
+        try:
+            data = json.loads(http_get(url, timeout=timeout, headers={"Accept-Language": NOMINATIM_LANGS}).decode("utf-8"))
+            self._osm_fail = 0
+            return data
+        except Exception as e:
+            self._osm_fail += 1
+            LOG.debug("servizio di geocoding non raggiungibile (%s): %s", url.split("?")[0], e)
+            return None
+
+    def _nominatim_reverse(self, lat: float, lon: float, zoom: int = 18, extratags: int = 0) -> Optional[Dict[str, Any]]:
+        params = {"format": "jsonv2", "lat": f"{lat:.6f}", "lon": f"{lon:.6f}", "zoom": zoom,
+                  "accept-language": NOMINATIM_LANGS, "namedetails": 1, "addressdetails": 1}
+        if extratags:
+            params["extratags"] = 1
+        data = self._remote_json("https://nominatim.openstreetmap.org/reverse?" + urllib.parse.urlencode(params))
+        return data if isinstance(data, dict) else None
+
+    # ---- traduzione italiana dei nomi (GeoNames, OSM name:it, Wikidata) -----
+    def _it_cache_get(self, key: str) -> Optional[str]:
+        try:
+            db = sqlite3.connect(str(self.poi_cache_path))
+            row = db.execute("SELECT name FROM it_names WHERE k=?", (key,)).fetchone()
+            db.close()
+            return None if row is None else (row[0] or "")
+        except Exception:
+            return None
+
+    def _it_cache_put(self, key: str, name: str) -> None:
+        try:
+            db = sqlite3.connect(str(self.poi_cache_path))
+            db.execute("INSERT OR REPLACE INTO it_names VALUES (?,?,?)", (key, name or "", dt_to_iso(_dt.datetime.now())))
+            db.commit()
+            db.close()
+        except Exception:
+            pass
+
+    def wikidata_label_it(self, qid: str) -> str:
+        """Etichetta italiana dell'elemento Wikidata (cache permanente). "" se non c'e' o se non e' in caratteri latini."""
+        qid = (qid or "").strip().split(";")[0].strip()
+        if not re.fullmatch(r"Q\d+", qid):
+            return ""
+        key = f"wd:{qid}"
+        hit = self._it_cache_get(key)
+        if hit is not None:
+            return hit
+        data = self._remote_json("https://www.wikidata.org/w/api.php?" + urllib.parse.urlencode(
+            {"action": "wbgetentities", "ids": qid, "props": "labels", "languages": "it", "format": "json"}))
+        if not isinstance(data, dict) or "entities" not in data:
+            return ""  # errore di rete: non si salva, si riprovera'
+        lab = ((((data.get("entities") or {}).get(qid) or {}).get("labels") or {}).get("it") or {}).get("value") or ""
+        lab = lab.strip() if _is_latin(lab) else ""
+        self._it_cache_put(key, lab)
+        return lab
+
+    def italian_city_name(self, name: str, cc: str, lat: float, lon: float,
+                          gn_city: Optional[Mapping[str, Any]] = None) -> str:
+        """Nome italiano del comune restituito da OSM (che, senza name:it, risponde in inglese o nel nome locale).
+
+        1. GeoNames (offline): se il nome OSM coincide con il nome internazionale della localita' vicina -> name_it
+        2. OSM: l'oggetto citta' (reverse zoom 10/13) con lo stesso nome -> il suo name:it
+        3. Wikidata: etichetta italiana dell'elemento collegato a quell'oggetto OSM
+        Risultati (anche negativi) in cache permanente."""
+        if not name:
+            return name
+        if (gn_city is not None and gn_city.get("dist_km", 99.0) < 30.0 and _is_latin(gn_city.get("name"))
+                and gn_city.get("name_orig") and gn_city["name"] != gn_city["name_orig"]):  # GeoNames ha name_it
+            if _same_name(name, gn_city["name_orig"]):
+                return gn_city["name"]
+            if _same_name(name, gn_city["name"]):
+                return name  # gia' il nome italiano
+        if (cc or "").upper() == "IT":
+            return name  # in Italia il nome OSM e' gia' quello italiano
+        key = f"city:{(cc or '').upper()}:{_fold_name(name)}"
+        hit = self._it_cache_get(key)
+        if hit is not None:
+            return hit or name
+        if self.offline:
+            return name
+        found, answered = "", False
+        for zoom in (10, 13):
+            data = self._nominatim_reverse(lat, lon, zoom=zoom, extratags=1)
+            if data is None:
+                continue
+            answered = True
+            nd = data.get("namedetails") or {}
+            names = {_fold_name(str(v)) for v in list(nd.values()) + [data.get("name") or ""] if v}
+            if _fold_name(name) not in names:
+                continue
+            it = str(nd.get("name:it") or "").strip()
+            if it and _is_latin(it):
+                found = it
+            else:
+                found = self.wikidata_label_it(str((data.get("extratags") or {}).get("wikidata") or ""))
+            break
+        if answered:
+            self._it_cache_put(key, found)
+        return found or name
 
     def osm_poi(self, lat: float, lon: float) -> Optional[str]:
         r = self.osm_reverse(lat, lon)
@@ -2512,11 +2608,13 @@ class LocalItalianGeoDB:
                     "district": "", "subdivision": ""}
         if osm and osm.get("city"):
             city_name = osm["city"]
-            # se OSM non ha il nome italiano risponde in inglese ("Addis Ababa"): se coincide con il nome
-            # internazionale della localita' GeoNames vicina si usa il suo nome italiano ("Addis Abeba")
-            if (city is not None and city["dist_km"] < 30.0 and city.get("name_orig")
-                    and _same_name(city_name, city["name_orig"]) and _is_latin(city["name"])):
-                city_name = city["name"]
+            # se OSM non ha il nome italiano risponde in inglese ("Addis Ababa"): si cerca la traduzione
+            # italiana in GeoNames, nell'oggetto citta' OSM e in Wikidata ("Addis Abeba")
+            try:
+                city_name = self.italian_city_name(city_name, (osm.get("cc") or (city or {}).get("cc") or ""),
+                                                   lat, lon, city)
+            except Exception as e:
+                LOG.debug("traduzione del comune fallita: %s", e)
             cc = (osm.get("cc") or (city or {}).get("cc") or "").upper()
             country = self.country_it(cc) if cc else (osm.get("country") or (city or {}).get("country", ""))
         else:
@@ -2532,6 +2630,8 @@ class LocalItalianGeoDB:
         poi = None
         if acc is None or acc <= self.POI_MAX_ACC_M:
             poi = (osm or {}).get("poi") or (self.geonames_poi(lat, lon, cc) if cc else None)
+            if poi and (osm or {}).get("poi") and (osm or {}).get("poi_wd"):  # POI senza name:it: etichetta Wikidata
+                poi = self.wikidata_label_it(osm["poi_wd"]) or poi
         if poi and (_same_name(poi, city_name) or _same_name(poi, district) or is_accommodation_name(poi)):
             poi = None
         place = f"{district}, {city_name}" if district else city_name
@@ -2572,8 +2672,15 @@ def _latin_only_fields(d: Mapping[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _fold_name(s: Optional[str]) -> str:
+    """Nome senza accenti, minuscolo, con trattini/apostrofi come spazi: per confrontare "Kraków" e "Krakow"."""
+    t = unicodedata.normalize("NFKD", s or "")
+    t = "".join(ch for ch in t if not unicodedata.combining(ch)).casefold()
+    return " ".join(re.sub(r"[-'’`.]", " ", t).split())
+
+
 def _same_name(a: Optional[str], b: Optional[str]) -> bool:
-    return bool(a) and bool(b) and a.strip().lower() == b.strip().lower()
+    return bool(a) and bool(b) and _fold_name(a) == _fold_name(b)
 
 
 _SUBDIVISION_RE = re.compile(r"^(municipio|municipalit[aà]|circoscrizione|circ\.|quartiere\s+[ivxlcdm\d]+$|zona\s+\d+$|"
@@ -2604,6 +2711,7 @@ def parse_nominatim_reverse(data: Mapping[str, Any], lat: Optional[float] = None
     cat = (data.get("category") or data.get("class") or "").lower()
     typ = (data.get("type") or "").lower()
     nd = data.get("namedetails") or {}
+    nm_it = str(nd.get("name:it") or "").strip()
     nm = next((str(n).strip() for n in (nd.get("name:it"), data.get("name"), nd.get("name:en"), nd.get("int_name"),
                                          nd.get("name:latin"), nd.get("name"))
                if n and str(n).strip() and _is_latin(str(n))), "")
@@ -2625,7 +2733,8 @@ def parse_nominatim_reverse(data: Mapping[str, Any], lat: Optional[float] = None
                     near = True
         if near and not _same_name(nm, city) and not _same_name(nm, district):
             poi = nm
-    return {"poi": poi, "district": district, "subdivision": subdivision, "city": city,
+    wd = str((data.get("extratags") or {}).get("wikidata") or "") if poi and not (nm_it and poi == nm_it) else ""
+    return {"poi": poi, "poi_wd": wd, "district": district, "subdivision": subdivision, "city": city,
             "country": addr.get("country") or "", "cc": (str((data.get("address") or {}).get("country_code") or "")).upper()}
 
 # =============================================================================
@@ -3889,23 +3998,26 @@ class OverlayCache:
         fs = max(14, int(h * 0.30))
         margin = int(W * 0.025)
         base_y = h - int(h * 0.22)
-        date_font = get_font(int(fs * 0.92), False)
-        dw, dh = text_size(d, when, date_font) if when else (0, 0)
+        # stesso font, corpo, colore e linea di base per localita' e data/ora
+        size, color, shadow = int(fs * 0.92), (245, 245, 245, 255), (0, 0, 0, 160)
+        font = get_font(size)
+        line_y = base_y - text_size(d, "00/00/0000  00:00", font)[1] + font.getmetrics()[0]
+        dw = text_size(d, when, font)[0] if when else 0
+
+        def put(x: int, text: str, f) -> None:
+            d.text((x + 2, line_y + 2), text, font=f, fill=shadow, anchor="ls")
+            d.text((x, line_y), text, font=f, fill=color, anchor="ls")
+
         if when:
-            d.text((W - margin - dw + 2, base_y - dh + 2), when, font=date_font, fill=(0, 0, 0, 160), anchor="la")
-            d.text((W - margin - dw, base_y - dh), when, font=date_font, fill=(245, 245, 245, 255), anchor="la")
+            put(W - margin - dw, when, font)
         if location:
             pin = draw_pin_icon(int(fs * 1.25))
             avail = W - 2 * margin - dw - pin.width - int(W * 0.05)
-            font = fit_text(d, location, avail, fs, True, min_size=max(12, fs // 2))
-            text = ellipsize(d, location, font, avail)
-            tw, th = text_size(d, text, font)
+            loc_font = fit_text(d, location, avail, size, min_size=max(12, fs // 2))  # si riduce solo se non ci sta
             px = margin
             py = base_y - pin.height + int(pin.height * 0.08)
             im.alpha_composite(pin, (px, max(0, py)))
-            tx = px + pin.width + int(fs * 0.35)
-            d.text((tx + 2, base_y - th + 2), text, font=font, fill=(0, 0, 0, 170))
-            d.text((tx, base_y - th), text, font=font, fill=(255, 255, 255, 255))
+            put(px + pin.width + int(fs * 0.35), ellipsize(d, location, loc_font, avail), loc_font)
         arr = np.asarray(im, dtype=np.float32)
         a_txt = arr[:, :, 3] / 255.0
         a = np.clip(alpha + a_txt * (1 - alpha), 0, 1)
