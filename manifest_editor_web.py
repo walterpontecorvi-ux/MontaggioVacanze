@@ -630,7 +630,7 @@ class ManifestHandler(BaseHTTPRequestHandler):
         legacy = [p.name for p in mv.find_projects(SCRIPT_DIR)] if self.workdir.resolve() != SCRIPT_DIR.resolve() else []
         self._json({"ok": True, "workdir": str(self.workdir), "workdir_exists": self.workdir.is_dir(),
                     "recent": self._recent(), "manifests": items, "code_dir": str(SCRIPT_DIR), "legacy": legacy,
-                    "media_roots": mv.load_media_roots()})
+                    "media_roots": mv.load_media_roots(), "output_dir": str(mv.load_output_dir() or "")})
 
     # ---- cartella progetti scelta dall'utente -------------------------------
     def _recent(self) -> List[str]:
@@ -704,8 +704,11 @@ class ManifestHandler(BaseHTTPRequestHandler):
     def api_media_roots_get(self, q) -> None:
         st = mv.normalize_media_roots(load_settings().get("media_roots"))
         eff = mv.load_media_roots()
+        out_dir = mv.load_output_dir()
         self._json({"ok": True, "roots": [{"name": k, "path": v, "exists": Path(v).is_dir(), "env": st.get(k) != v}
                                           for k, v in sorted(eff.items())],
+                    "output_dir": {"path": str(out_dir or ""), "exists": bool(out_dir) and out_dir.is_dir(),
+                                   "env": bool(os.environ.get("MONTAGGIO_OUTPUT_DIR"))},
                     "data_dir": str(mv.default_data_dir()), "code_dir": str(SCRIPT_DIR)})
 
     def api_media_roots_post(self, body: Dict[str, Any]) -> None:
@@ -725,6 +728,15 @@ class ManifestHandler(BaseHTTPRequestHandler):
                 raise ValueError(f"Percorso non valido per {name}: serve un percorso assoluto")
             roots[name] = str(Path(path).expanduser())
         st = load_settings()
+        if "output_dir" in body:
+            out_dir = str(body.get("output_dir") or "").strip()
+            if out_dir:
+                od = Path(out_dir).expanduser()
+                if not od.is_absolute() or not od.is_dir():
+                    raise ValueError(f"Cartella non trovata: {out_dir}")
+                st["output_dir"] = str(od)
+            else:
+                st.pop("output_dir", None)
         st["media_roots"] = roots
         save_settings(st)
         self.api_media_roots_get({})
@@ -775,7 +787,7 @@ class ManifestHandler(BaseHTTPRequestHandler):
             raise ValueError("La cartella progetti e' quella del codice dell'app: scegline una separata")
         if p.exists() and not body.get("overwrite"):
             raise ValueError(f"Il progetto {p.name} esiste gia'")
-        out = str(body.get("output") or "").strip() or str(self.workdir / (p.stem + ".mp4"))
+        out = str(body.get("output") or "").strip() or str(self._default_output(p))
         opts = dict(body.get("options") or {})
         for k in ("min_photo_dur", "max_photo_dur", "max_video_dur"):
             if body.get(k) not in (None, ""):
@@ -789,10 +801,24 @@ class ManifestHandler(BaseHTTPRequestHandler):
         self._json({"ok": True, "name": p.name})
 
     # ---- job ---------------------------------------------------------------------
+    def _default_output(self, p: Path) -> Path:
+        """Video finale del progetto p se non indicato: cartella video di questo PC, altrimenti accanto al progetto."""
+        return (mv.load_output_dir() or self.workdir) / (p.stem + ".mp4")
+
+    @staticmethod
+    def _prepare_output_dir(out_file: str) -> None:
+        """Crea la cartella dell'output, ma non la cartella video predefinita: se manca, il disco o la condivisione
+        di rete non e' montata e il video finirebbe sul disco di sistema."""
+        parent = Path(out_file).parent
+        base = mv.load_output_dir()
+        if base and not base.is_dir() and (parent == base or base in parent.parents):
+            raise ValueError(f"Cartella video non disponibile: {base}. Controlla che il disco o la condivisione di rete sia montata")
+        parent.mkdir(parents=True, exist_ok=True)
+
     def _start_job(self, mode: str, p: Path, data: Dict[str, Any], output: Optional[str] = None) -> str:
         assert self.jobs is not None
         cmd = [self.python_exe, str(MV_SCRIPT)]
-        out = output or data.get("output") or str(self.workdir / (p.stem + ".mp4"))
+        out = output or data.get("output") or str(self._default_output(p))
         if mode == "analyze":
             cmd += ["--media-dir", data["media_dir"]]
             if data.get("music_dir"):
@@ -806,13 +832,13 @@ class ManifestHandler(BaseHTTPRequestHandler):
         elif mode in ("preview", "preview360"):
             o = Path(out)
             out_file = str(o.with_name(o.stem + "_preview.mp4"))
-            Path(out_file).parent.mkdir(parents=True, exist_ok=True)
+            self._prepare_output_dir(out_file)
             cmd += ["--from-manifest", str(p), "--preview", "-o", out_file]
             if mode == "preview360":
                 cmd += ["--preview-res", "360"]
         elif mode == "render":
             out_file = str(Path(out).expanduser())
-            Path(out_file).parent.mkdir(parents=True, exist_ok=True)  # crea la cartella padre dell'output
+            self._prepare_output_dir(out_file)
             cmd += ["--from-manifest", str(p), "-o", out_file]
         else:
             raise ValueError("Modalita' sconosciuta")
@@ -1354,6 +1380,9 @@ main{padding:14px 16px 160px}
   Le foto e i video si ritrovano comunque dentro la cartella media del progetto: basta che la cartella media sia giusta.</p>
   <div id="r-list"></div>
   <div class="row"><button id="r-add">＋ Aggiungi radice</button></div>
+  <h2>🎬 Cartella dei video finali</h2>
+  <p class="mute">I nuovi progetti salvano qui il video. Vale solo per questo PC; se è vuota, il video va accanto al progetto.</p>
+  <div class="row"><input type="text" id="r-output" class="grow"><button onclick="browse('workdir','r-output')">📁</button><span id="r-outwarn" class="badge warn" style="display:none">⚠ non trovata su questo PC</span></div>
   <p class="mute" id="r-info"></p>
   <div class="acts"><button onclick="closeModal('m-roots')">Annulla</button><button class="pri" id="r-save">Salva</button></div>
 </div></div>
@@ -1483,7 +1512,7 @@ const fmtT=s=>{s=Math.max(0,Math.round(s));const m=Math.floor(s/60),x=s%60;retur
 function showEmpty(){$("#empty").style.display="block";$("#proj").style.display="none";S.name=null;S.data=null;setSaveState();}
 // select: nome del progetto da aprire; senza select resta aperto quello corrente (se e' ancora nella cartella)
 async function loadList(select){
-  const j=await api("/api/manifests");S.info.workdir=j.workdir;S.list=j;$("#wd").textContent=j.workdir;
+  const j=await api("/api/manifests");S.info.workdir=j.workdir;S.info.output_dir=j.output_dir;S.list=j;$("#wd").textContent=j.workdir;
   const sel=$("#projsel");sel.innerHTML=`<option value="">${T("— scegli progetto —")}</option>`;
   j.manifests.forEach(m=>{const o=document.createElement("option");o.value=m.name;o.textContent=`${m.name} — ${m.included}/${m.entries}${m.output_exists?" 🎬":""}`;sel.appendChild(o);});
   const want=select||S.name;
@@ -1533,13 +1562,15 @@ function rootRow(r){return `<div class="row rrow"><input type="text" class="r-na
 function bindRootRows(){document.querySelectorAll("#r-list .r-del").forEach(b=>b.onclick=()=>b.closest(".rrow").remove());}
 async function openRoots(){
   try{const j=await api("/api/media-roots");$("#r-list").innerHTML=(j.roots.length?j.roots:[{}]).map(rootRow).join("");bindRootRows();
+    const od=j.output_dir;$("#r-output").value=od.path;$("#r-output").disabled=od.env;$("#r-output").nextElementSibling.disabled=od.env;$("#r-outwarn").style.display=od.path&&!od.exists?"":"none";
     $("#r-info").innerHTML=T`Cartella dati (progetti): <code>${esc(j.data_dir)}</code> • cartella del codice: <code>${esc(j.code_dir)}</code>`;openModal("m-roots");}
   catch(e){toast(e.message);}
 }
 $("#r-add").onclick=()=>{$("#r-list").insertAdjacentHTML("beforeend",rootRow({}));bindRootRows();};
 $("#r-save").onclick=async()=>{
   const roots=[...document.querySelectorAll("#r-list .rrow")].map(d=>({name:d.querySelector(".r-name").value.trim(),path:d.querySelector(".r-path").value.trim()}));
-  try{if(S.dirty&&S.name)await save();await post("/api/media-roots",{roots});closeModal("m-roots");toast(T("Radici media salvate"));if(S.name)await openProject(S.name);}catch(e){toast(e.message,5000);}
+  try{if(S.dirty&&S.name)await save();const body={roots};if(!$("#r-output").disabled)body.output_dir=$("#r-output").value.trim();
+    const r=await post("/api/media-roots",body);S.info.output_dir=r.output_dir.path;closeModal("m-roots");toast(T("Radici media salvate"));if(S.name)await openProject(S.name);}catch(e){toast(e.message,5000);}
 };
 async function openProject(name){
   if(S.dirty&&S.name)await save();
@@ -2093,6 +2124,7 @@ function browseWill(){if(B.kind==="media")$("#b-will").textContent=mediaCountTex
 let B={kind:"media",target:null,path:""};
 async function browse(kind,target){
   B={kind,target,path:""};let cur=target?$("#"+target).value.trim():"";if(!cur&&(kind==="workdir"||kind==="project"))cur=S.info.workdir||"";
+  const outDir=kind==="output"&&!cur?S.info.output_dir||"":"";
   $("#b-title").textContent={media:T("📁 Scegli la cartella dei media"),mp3:T("🎵 Scegli la cartella degli MP3"),output:T("🎬 Scegli dove salvare il video"),
     workdir:T("📂 Scegli la cartella dei progetti"),project:T("📄 Apri un progetto .json")}[kind];
   $("#b-mp4wrap").style.display=kind==="output"?"block":"none";
@@ -2103,6 +2135,7 @@ async function browse(kind,target){
   $("#b-choose").textContent=kind==="output"?T("Usa questo file"):(kind==="workdir"&&!target?T("Usa questa cartella per i progetti"):T("Scegli questa cartella"));
   let start=cur;if(kind==="output"&&cur){const parts=cur.split(/[\\/]/);$("#b-fname").value=parts.pop()||"vacanze.mp4";start=parts.join("/")||"/";}
   if(kind==="output"&&!cur)$("#b-fname").value=(S.name?S.name.replace(/\.json$/i,""):"vacanze")+".mp4";
+  if(outDir)start=outDir;
   $("#b-mkrow").style.display="none";
   openModal("m-browse");await browseTo(start);
 }
@@ -2148,7 +2181,7 @@ $("#b-choose").onclick=()=>{
 // ---------- nuovo progetto ----------
 function openNew(){
   $("#n-rec").checked=true;$("#n-noraw").checked=true;$("#n-mcount").textContent="";
-  $("#n-wd").value=S.info.workdir||"";$("#n-name").value="";$("#n-media").value="";$("#n-music").value="";$("#n-output").value="";$("#n-title").value="";$("#n-subtitle").value="";$("#n-outbadge").textContent="–";
+  $("#n-wd").value=S.info.workdir||"";$("#n-name").value="";$("#n-media").value="";$("#n-music").value="";$("#n-output").value="";$("#n-output").placeholder=S.info.output_dir||"";$("#n-title").value="";$("#n-subtitle").value="";$("#n-outbadge").textContent="–";
   openModal("m-new");
 }
 $("#btn-new").onclick=openNew;

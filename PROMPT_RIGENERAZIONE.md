@@ -420,6 +420,8 @@ Interfaccia (tutto in italiano):
   pulsante **📁＋ Nuova cartella** nel selettore; `/api/manifest` restituisce il manifest adattato a questo PC più
   `_local` (`media_dir_exists`, `missing`, `media`), che il salvataggio toglie; badge «⚠ non trovata su questo PC»
   accanto a 📁 Media; cambiando la cartella media il progetto viene salvato e riaperto (file ritrovati via `rel_path`).
+  (v5.11) `mv.load_output_dir()` = `MONTAGGIO_OUTPUT_DIR` o `output_dir` in `studio.json`: cartella predefinita dei video per
+  PC, in `GET/POST /api/media-roots` e nella finestra Radici media; mai creata dall'app se manca (disco non montato → errore).
   `--migra-progetti [DA]` sposta i progetti da riga di comando. `.gitignore` nella cartella del codice.
 
 ## 7. Servizio systemd (`install_systemd_service.sh`)
