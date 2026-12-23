@@ -78,7 +78,9 @@ Servizio sempre attivo (Linux con systemd): `./install_systemd_service.sh` (serv
    MobileNetV2 ONNX, nitidezza (sul volto se presente) ed esposizione; punteggio di qualità.
 5. **Deduplicazione** (`--keep-duplicates` per disattivarla): `_v1` batte l'originale, il video batte la foto della stessa
    scena (stesso prefisso o entro 15 s con dHash ≤ 13), tra le raffiche entro 120 s (dHash ≤ 9) resta la migliore.
-6. **Foto**: raddrizzamento orizzonte 0.7°–7.5° con ritaglio senza bordi neri (`--no-straighten`), editor non
+6. **Foto**: raddrizzamento orizzonte 0.7°–7.5° con ritaglio senza bordi neri (`--no-straighten`); dalla v5.9.4 si
+   basa su orizzonte, verticali e orizzontali insieme, compensa la prospettiva e nel dubbio non tocca la foto (per
+   aggiornare un progetto esistente basta la Ri-analisi: le correzioni fatte a mano restano). Editor non
    distruttivo dal manifest (`rotate_deg`, `straighten_deg`, `adj_auto`, `adj_shadows`, `adj_exposure`, `adj_contrast`,
    `adj_saturation`, `adj_temperature`), Ken Burns con easing e safe-frame sui volti; le foto orizzontali e quadrate
    (4:3, 3:2, 1:1) sono ritagliate a riempire il 16:9 centrando sui volti, le verticali restano intere su sfondo

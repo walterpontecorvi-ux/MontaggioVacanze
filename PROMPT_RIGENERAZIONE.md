@@ -191,8 +191,14 @@ più vicino nel tempo (gap minore ≤ 25% del maggiore oppure ≤ 5 min); altrim
 Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa scena del video ...").
 
 ### 4.6 Foto
-- Raddrizzamento automatico dell'orizzonte tra 0.7° e 7.5° (Canny + HoughLinesP, compatibile con le diverse forme
-  dell'output di OpenCV 4/5) con **ritaglio di sicurezza senza bordi neri** (`--no-straighten` per disattivare).
+- Raddrizzamento automatico dell'orizzonte tra 0.7° e 7.5° con **ritaglio di sicurezza senza bordi neri**
+  (`--no-straighten` per disattivare). (v5.9.4) Segmenti LSD su immagine a 640 px (ripiego Canny + HoughLinesP,
+  compatibile con le diverse forme dell'output di OpenCV 4/5) e tre indizi: linea d'orizzonte lunga ≥ 60% della
+  larghezza con cielo liscio sopra; verticali; orizzontali. Verticali e orizzontali sono adattate con
+  `angolo = inclinazione + prospettiva × posizione`, così la convergenza dei palazzi non passa per inclinazione.
+  Si corregge solo con orizzonte affidabile, con almeno 6 verticali coerenti o con due indizi concordi entro 1°; se
+  orizzonte e verticali si contraddicono, o c'è solo una linea isolata (battigia, tetto, strada), la foto non si tocca.
+  Le analisi in cache senza `tilt_algo` = `TILT_ALGO_VERSION` ricalcolano solo l'inclinazione.
 - Editor non distruttivo letto dal manifest: `rotate_deg` (0/90/180/270), `straighten_deg` (±15),
   `adj_auto` (None/True/False), `adj_shadows` (−0.5…1), `adj_exposure`, `adj_contrast`, `adj_saturation`,
   `adj_temperature` (−1…1). Auto = livelli automatici morbidi + CLAHE leggero. Le ombre schiariscono i toni scuri

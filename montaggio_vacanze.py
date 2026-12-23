@@ -1369,61 +1369,145 @@ def rotate_and_crop_safe(img: np.ndarray, angle_deg: float, face_center=None, fa
     return out, fc, fb
 
 
-def estimate_horizon_tilt_deg(img: np.ndarray, min_deg: float = 0.7, max_deg: float = 7.5) -> float:
-    """Stima l'inclinazione dell'orizzonte (Canny + HoughLinesP).
+TILT_ALGO_VERSION = 2  # da incrementare quando cambia la stima: le analisi in cache ricalcolano solo l'inclinazione
 
-    Ritorna l'angolo (gradi, convenzione OpenCV antioraria) da passare a rotate_and_crop_safe per
-    raddrizzare la foto, oppure 0.0 se l'inclinazione e' fuori da [min_deg, max_deg] o incerta.
-    Compatibile OpenCV 4 ((N,1,4)) e 5 ((N,4)) grazie a lines.reshape(-1, 4).
+
+def _detect_line_segments(gray: np.ndarray) -> np.ndarray:
+    """Segmenti rettilinei (N, 4) come x1, y1, x2, y2: LSD (preciso a frazioni di grado), altrimenti Canny + HoughLinesP.
+
+    Compatibile OpenCV 4 ((N,1,4)) e 5 ((N,4)) grazie a reshape(-1, 4).
+    """
+    try:
+        lines = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD).detect(gray)[0]
+    except (AttributeError, cv2.error):  # LSD assente in alcune versioni di OpenCV 4
+        lines = cv2.HoughLinesP(cv2.Canny(gray, 50, 150), 1, np.pi / 720.0, threshold=40, minLineLength=30, maxLineGap=12)
+    return np.zeros((0, 4)) if lines is None else np.asarray(lines, dtype=np.float64).reshape(-1, 4)
+
+
+def _fit_tilt(angles: np.ndarray, pos: np.ndarray, weights: np.ndarray, sigma: float = 0.7) -> Dict[str, float]:
+    """Adatta angolo = tilt + persp * pos (pos = -0.5..0.5 nel fotogramma) in modo robusto.
+
+    'persp' assorbe la convergenza prospettica (palazzi ripresi dal basso, facciate di scorcio), che altrimenti
+    verrebbe scambiata per inclinazione della fotocamera.
+    """
+    tilts, persps = np.arange(-9.0, 9.01, 0.25), np.arange(-24.0, 24.1, 2.0)
+    res = angles[None, None, :] - tilts[:, None, None] - persps[None, :, None] * pos[None, None, :]
+    score = (np.exp(-(res / sigma) ** 2) * weights).sum(axis=2)
+    score *= (1 - 0.006 * np.abs(persps))[None, :] * (1 - 0.015 * np.abs(tilts))[:, None]
+    i, j = np.unravel_index(int(np.argmax(score)), score.shape)
+    t, k = float(tilts[i]), float(persps[j])
+    for _ in range(3):  # rifinitura ai minimi quadrati pesati
+        w = weights * np.exp(-((angles - t - k * pos) / sigma) ** 2)
+        sw, reg = w.sum(), 0.02 * w.sum()
+        if sw < 1e-6:
+            break
+        a = np.array([[sw, (w * pos).sum()], [(w * pos).sum(), (w * pos * pos).sum() + reg]])
+        t, k = (float(v) for v in np.linalg.solve(a, np.array([(w * angles).sum(), (w * pos * angles).sum() + reg * k])))
+    inl = np.abs(angles - t - k * pos) < 1.2 * sigma
+    return {"tilt": t, "persp": k, "count": int(inl.sum()), "length": float(weights[inl].sum()),
+            "share": float(weights[inl].sum() / weights.sum()),
+            "balance": float(min(weights[inl & (pos < 0)].sum(), weights[inl & (pos > 0)].sum()) / max(weights[inl].sum(), 1e-6))}
+
+
+def _find_skyline(gray: np.ndarray, segs: np.ndarray, angles: np.ndarray, lengths: np.ndarray) -> Optional[Dict[str, float]]:
+    """Cerca la linea quasi orizzontale piu' simile a un orizzonte: lunga (anche a tratti) e con cielo liscio sopra."""
+    h, w = gray.shape[:2]
+    diag = math.sqrt(h * w)
+    mx, my = (segs[:, 0] + segs[:, 2]) / 2, (segs[:, 1] + segs[:, 3]) / 2
+    x0, x1 = np.minimum(segs[:, 0], segs[:, 2]), np.maximum(segs[:, 0], segs[:, 2])
+    cands: List[Tuple[float, float, float]] = []  # (copertura, pendenza, y al centro)
+    for j in np.argsort(-lengths)[:25]:
+        slope = math.tan(math.radians(angles[j]))
+        same = np.zeros(len(segs), bool)
+        for _ in range(2):  # raccoglie i segmenti allineati e riadatta la retta
+            near = (np.abs(my - my[j] - (mx - mx[j]) * slope) < 0.008 * diag) & \
+                   (np.abs(angles - math.degrees(math.atan(slope))) < 2.5)
+            if near.sum() < 1:
+                break
+            same = near
+            if near.sum() < 2:
+                break
+            s, sw = segs[near], np.sqrt(np.tile(lengths[near], 2))
+            slope = float(np.polyfit(np.r_[s[:, 0], s[:, 2]], np.r_[s[:, 1], s[:, 3]], 1, w=sw)[0])
+        covered = np.zeros(w + 1, bool)
+        for a, b in zip(x0[same], x1[same]):
+            covered[int(max(0, a)):int(b) + 1] = True
+        cands.append((float(covered.mean()), slope, float(my[j] + (w / 2 - mx[j]) * slope)))
+    texture = np.abs(cv2.Laplacian(cv2.GaussianBlur(gray, (3, 3), 0), cv2.CV_32F)) > 6
+    rows, cols = np.arange(h)[:, None], np.arange(w)
+    best = None
+    kept: List[Tuple[float, float, float]] = []
+    for cov, slope, yc in sorted(cands, reverse=True):
+        if cov < 0.3 or len(kept) >= 8:
+            break
+        if any(abs(yc - ky) <= 0.012 * h and abs(slope - ks) <= 0.01 for _, ks, ky in kept):
+            continue
+        kept.append((cov, slope, yc))
+        above = rows < yc + (cols - w / 2) * slope - 4
+        if above.sum() < 50 or not 0.05 < yc / h < 0.95:
+            continue
+        cand = {"tilt": math.degrees(math.atan(slope)), "coverage": cov, "texture_above": float(texture[above].mean())}
+        if best is None or cov - 1.5 * cand["texture_above"] > best["coverage"] - 1.5 * best["texture_above"]:
+            best = cand
+    return best
+
+
+def estimate_horizon_tilt_deg(img: np.ndarray, min_deg: float = 0.7, max_deg: float = 7.5) -> float:
+    """Stima l'inclinazione della foto da orizzonte, linee verticali e linee orizzontali.
+
+    Ritorna l'angolo (gradi, convenzione OpenCV antioraria) da passare a rotate_and_crop_safe per raddrizzare la
+    foto, oppure 0.0 se l'inclinazione e' fuori da [min_deg, max_deg] o incerta. Una linea isolata (battigia, tetto,
+    bordo di una strada) non basta: serve un orizzonte lungo con cielo liscio sopra, oppure un gruppo di verticali
+    coerenti, oppure due indizi indipendenti concordi. Se orizzonte e verticali si contraddicono la foto non si tocca.
     """
     if img is None or img.size == 0:
         return 0.0
     gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY) if img.ndim == 3 else img
+    scale = 640.0 / max(gray.shape[:2])
+    if scale < 1.0:
+        gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     h, w = gray.shape[:2]
-    scale = 800.0 / max(h, w) if max(h, w) > 800 else 1.0
-    if scale != 1.0:
-        gray = cv2.resize(gray, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-    h, w = gray.shape[:2]
-    gray = cv2.GaussianBlur(gray, (5, 5), 0)
-    med = float(np.median(gray))
-    edges = cv2.Canny(gray, int(max(20, 0.3 * med)), int(min(200, max(60, 0.8 * med))))
-    lines = cv2.HoughLinesP(edges, 1, np.pi / 360.0, threshold=max(30, w // 12),
-                            minLineLength=int(w * 0.22), maxLineGap=int(w * 0.02) + 2)
-    if lines is None or len(lines) == 0:
+    diag = math.sqrt(h * w)
+    segs = _detect_line_segments(gray)
+    dx, dy = segs[:, 2] - segs[:, 0], segs[:, 3] - segs[:, 1]
+    lengths = np.hypot(dx, dy)
+    ok = lengths > 0.035 * diag
+    segs, dx, dy, lengths = segs[ok], dx[ok], dy[ok], lengths[ok]
+    angles = (np.degrees(np.arctan2(dy, dx)) + 90.0) % 180.0 - 90.0  # -90..90, 0 = orizzontale
+    from_vertical = angles % 180.0 - 90.0
+    is_v, is_h = np.abs(from_vertical) < 18.0, np.abs(angles) < 14.0
+
+    vert = horiz = sky = None
+    if is_v.sum() >= 3:
+        vert = _fit_tilt(from_vertical[is_v], (segs[is_v, 0] + segs[is_v, 2]) / (2.0 * w) - 0.5, lengths[is_v] / diag)
+    if is_h.any():
+        horiz = _fit_tilt(angles[is_h], (segs[is_h, 1] + segs[is_h, 3]) / (2.0 * h) - 0.5, lengths[is_h] / diag)
+        sky = _find_skyline(gray, segs[is_h], angles[is_h], lengths[is_h])
+
+    def usable(f: Optional[Dict[str, float]]) -> bool:  # indizio debole: vale solo se confermato da un altro
+        if f is None or f["count"] < 3 or f["length"] < 0.5:
+            return False
+        # con prospettiva forte il valore al centro e' attendibile solo se le linee stanno da entrambi i lati
+        return abs(f["persp"]) <= 4.0 or (abs(f["persp"]) <= 14.0 and f["balance"] >= 0.25 and f["share"] >= 0.6)
+
+    sky_ok = sky is not None and sky["coverage"] >= max(0.6, 0.5 + sky["texture_above"]) and \
+        sky["texture_above"] <= 0.2
+    vert_ok = usable(vert) and vert["count"] >= 6 and vert["length"] >= 1.0 and vert["share"] >= 0.45
+    if sky_ok:
+        if vert_ok and abs(sky["tilt"] - vert["tilt"]) > 1.5:
+            return 0.0
+        tilt = sky["tilt"]
+    elif usable(vert) and sky is not None and abs(sky["tilt"] - vert["tilt"]) <= 1.0:
+        tilt = (sky["tilt"] + vert["tilt"]) / 2.0
+    elif usable(vert) and usable(horiz) and abs(horiz["tilt"] - vert["tilt"]) <= 1.0:
+        tilt = (horiz["tilt"] + vert["tilt"]) / 2.0
+    elif vert_ok:
+        tilt = vert["tilt"]
+    else:
         return 0.0
-    segs = np.asarray(lines).reshape(-1, 4).astype(np.float64)
-    angles, weights = [], []
-    for x1, y1, x2, y2 in segs:
-        dx, dy = x2 - x1, y2 - y1
-        length = math.hypot(dx, dy)
-        if length < 1:
-            continue
-        a = math.degrees(math.atan2(dy, dx))
-        if a > 90:
-            a -= 180
-        elif a < -90:
-            a += 180
-        if abs(a) <= max_deg + 2.5:  # quasi orizzontali
-            angles.append(a)
-            weights.append(length)
-        else:
-            av = a - 90 if a > 0 else a + 90  # quasi verticali (architetture)
-            if abs(av) <= max_deg + 2.5:
-                angles.append(av)
-                weights.append(length * 0.6)
-    if not angles:
-        return 0.0
-    angles_a, weights_a = np.array(angles), np.array(weights)
-    order = np.argsort(angles_a)
-    cw = np.cumsum(weights_a[order])
-    med_angle = float(angles_a[order][np.searchsorted(cw, cw[-1] / 2.0)])
-    near = np.abs(angles_a - med_angle) < 1.5
-    if weights_a[near].sum() < 0.5 * weights_a.sum():
-        return 0.0  # linee troppo discordanti: meglio non toccare
-    tilt = float(np.average(angles_a[near], weights=weights_a[near]))
     if abs(tilt) < min_deg or abs(tilt) > max_deg:
         return 0.0
-    return round(tilt, 2)
+    return round(float(tilt), 2)
 
 
 def _auto_levels(f: np.ndarray, lo_pct: float = 0.5, hi_pct: float = 99.5, strength: float = 0.45) -> np.ndarray:
@@ -4731,9 +4815,15 @@ def run_analysis(args: argparse.Namespace) -> Tuple[List[TimelineEntry], List[Di
                         cache.put(p, params + "|photo", e.to_dict())
                 except Exception as ex:
                     LOG.debug("orario non rivalutabile %s: %s", p, ex)
+            if kind == "photo" and not args.no_straighten and cached.get("tilt_algo") != TILT_ALGO_VERSION:
+                try:  # cache di versioni < 5.9.4: ricalcola solo l'inclinazione, non tutta l'analisi
+                    e.auto_tilt_deg = e.straighten_deg = estimate_horizon_tilt_deg(load_image_rgb(p, max_side=1280))
+                    cache.put(p, params + "|photo", {**e.to_dict(), "tilt_algo": TILT_ALGO_VERSION})
+                except Exception as ex:
+                    LOG.debug("inclinazione non ricalcolabile %s: %s", p, ex)
         elif kind == "photo":
             e = analyze_photo(p, media_dir, ai, not args.no_straighten)
-            cache.put(p, params + "|photo", e.to_dict())
+            cache.put(p, params + "|photo", {**e.to_dict(), "tilt_algo": TILT_ALGO_VERSION})
         else:
             e = analyze_video(p, media_dir, ai, args.max_video_dur, not args.no_highlights)
             cache.put(p, params + "|video", e.to_dict())
