@@ -385,6 +385,10 @@ Interfaccia (tutto in italiano):
   nessun volto). Riquadro trascinabile con pallini touch (pointer events), proporzioni Libero/16:9/4:3/3:2/1:1/9:16,
   Applica/Annulla/Rimuovi; durante il ritaglio l'anteprima usa `&nocrop=1`. Ruotare di 90° cancella il ritaglio.
   Nel render la foto ritagliata segue le regole normali (verticale intera su sfondo, altrimenti riempie il 16:9).
+- (v5.10) **Lingua dell'interfaccia** dal browser: `pick_language(Accept-Language)` sceglie tra italiano (testi nel codice)
+  e i cataloghi `lingue/<codice>.json`, inglese come ripiego, italiano senza header; `?lang=xx` forza. Nella pagina
+  `T("…")`/`` T`…${x}` `` per i testi (sezione `ui`, chiave = testo italiano con `{0}`), `TD(…)` per i testi italiani
+  salvati nel manifest o inviati dal server (sezione `data`). Nel manifest note e chiavi restano **sempre in italiano**.
 - **🕒 Data e ora** nel lightbox (foto e video): campo `datetime-local`, **Solo questo file** (`timestamp_manual`),
   **Tutta la fotocamera** (`time_offsets[device] = nuovo - timestamp_orig`), **⇠ Sposta prima / Sposta dopo ⇢**
   (orario manuale a metà tra i due vicini, o ±1 s), annulla per file e per fotocamera, posizione "n di N". Pulsante

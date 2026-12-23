@@ -51,6 +51,8 @@ APP_TITLE = "MontaggioVacanze & Manifest Studio"
 MV_SCRIPT = SCRIPT_DIR / "montaggio_vacanze.py"
 THUMB_DIR = mv.CACHE_ROOT / "web_thumbs_v3"
 DEFAULT_PORT = 8090
+LANG_DIR = SCRIPT_DIR / "lingue"  # cataloghi <codice>.json; l'italiano e' la lingua dei testi nel codice
+SOURCE_LANG, FALLBACK_LANG = "it", "en"
 
 
 # =============================================================================
@@ -196,6 +198,45 @@ def is_desktop_session() -> bool:
     if sys.platform.startswith("linux"):
         return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     return sys.platform in ("darwin", "win32")
+
+
+# =============================================================================
+#  Lingua dell'interfaccia
+# =============================================================================
+def available_languages() -> List[str]:
+    return [SOURCE_LANG] + sorted(p.stem.lower() for p in LANG_DIR.glob("*.json") if p.stem.lower() != SOURCE_LANG)
+
+
+def pick_language(accept: Optional[str], available: Optional[List[str]] = None) -> str:
+    """Lingua dell'interfaccia dall'header Accept-Language: la prima preferita tra quelle disponibili, altrimenti
+    inglese. Senza header (curl, script) resta l'italiano."""
+    avail = available_languages() if available is None else available
+    prefs: List[Tuple[float, str]] = []
+    for part in (accept or "").split(","):
+        tag, _, params = part.strip().partition(";")
+        m = re.search(r"q\s*=\s*([\d.]+)", params)
+        try:
+            q = float(m.group(1)) if m else 1.0
+        except ValueError:
+            q = 0.0
+        code = tag.strip().lower().split("-")[0]
+        if code and code != "*" and q > 0:
+            prefs.append((q, code))
+    for _q, code in sorted(prefs, key=lambda x: -x[0]):  # ordinamento stabile: a parita' di q vale l'ordine
+        if code in avail:
+            return code
+    return FALLBACK_LANG if prefs and FALLBACK_LANG in avail else SOURCE_LANG
+
+
+def load_catalog(lang: str) -> Dict[str, Dict[str, str]]:
+    """Catalogo {"ui": testi dell'interfaccia, "data": testi italiani salvati nei progetti o inviati dal server}."""
+    cat: Dict[str, Any] = {}
+    if lang != SOURCE_LANG:
+        try:
+            cat = json.loads((LANG_DIR / f"{lang}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            sys.stderr.write(f"[avviso] catalogo lingua '{lang}' non leggibile: {e}\n")
+    return {"ui": cat.get("ui") or {}, "data": cat.get("data") or {}}
 
 
 # =============================================================================
@@ -555,8 +596,12 @@ class ManifestHandler(BaseHTTPRequestHandler):
 
     # ---- pagine --------------------------------------------------------------
     def page_index(self, q) -> None:
+        want = (q.get("lang", [""])[0] or "").lower()  # ?lang=en forza una lingua, altrimenti decide il browser
+        lang = want if want in available_languages() else pick_language(self.headers.get("Accept-Language"))
+        i18n = json.dumps({"lang": lang, **load_catalog(lang)}, ensure_ascii=False).replace("<", "\\u003c")
         html = INDEX_HTML.replace("__APP_VERSION__", mv.APP_VERSION).replace("__APP_TITLE__", APP_TITLE)
-        self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        html = html.replace('<html lang="it">', f'<html lang="{lang}">', 1).replace("__I18N__", i18n, 1)
+        self._send(200, html.encode("utf-8"), "text/html; charset=utf-8", {"Vary": "Accept-Language", "Content-Language": lang})
 
     def api_info(self, q) -> None:
         self._json({"ok": True, "version": mv.APP_VERSION, "workdir": str(self.workdir), "platform": platform.system(),
@@ -1398,13 +1443,36 @@ main{padding:14px 16px 160px}
 <script>
 "use strict";
 const $=s=>document.querySelector(s);
+// ---------- lingua dell'interfaccia ----------
+// I testi nel codice sono in italiano e fanno da chiave nel catalogo lingue/<codice>.json (se manca, resta l'italiano).
+// T("testo") o T`testo con ${valori}` (chiave "testo con {0}") per i testi dell'interfaccia;
+// TD(testo) per testi italiani gia' composti: note e motivi salvati nel progetto, errori e fasi inviati dal server.
+const I18N=__I18N__;
+const LOCALE=I18N.lang==="it"?"it-IT":((navigator.languages||[]).find(l=>l.toLowerCase().split("-")[0]===I18N.lang)||I18N.lang);
+const fillT=(t,v)=>t.replace(/\{(\d+)\}/g,(m,i)=>i<v.length?v[i]:m);
+function T(s,...v){const k=Array.isArray(s)?s.reduce((a,p,i)=>a+"{"+(i-1)+"}"+p):s;return fillT(I18N.ui[k]??k,v);}
+const TD_PATTERNS=Object.entries(I18N.data).filter(([k])=>k.includes("{0}")).sort((a,b)=>b[0].replace(/\{\d+\}/g,"").length-a[0].replace(/\{\d+\}/g,"").length)
+  .map(([k,t])=>[new RegExp("^"+k.split(/\{\d+\}/).map(x=>x.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")).join("([^]*?)")+"$"),t]);
+function TD(s){
+  s=String(s??"");if(!s||I18N.lang==="it")return s;if(I18N.data[s]!==undefined)return I18N.data[s];
+  if(s.includes(" | "))return s.split(" | ").map(TD).join(" | ");
+  for(const [re,t] of TD_PATTERNS){const m=re.exec(s);if(m)return fillT(t,m.slice(1).map(TD));}
+  return s;
+}
+(function translatePage(){  // testi fissi della pagina, prima che arrivi qualunque dato dell'utente
+  if(I18N.lang==="it")return;const tr=s=>I18N.ui[s.trim().replace(/\s+/g," ")];
+  const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+  while(w.nextNode()){const n=w.currentNode;if(n.parentElement.closest("script,style"))continue;const t=tr(n.nodeValue);
+    if(t!==undefined)n.nodeValue=n.nodeValue.match(/^\s*/)[0]+t+n.nodeValue.match(/\s*$/)[0];}
+  document.querySelectorAll("[title],[placeholder]").forEach(el=>["title","placeholder"].forEach(a=>{const v=el.getAttribute(a),t=v&&tr(v);if(t)el.setAttribute(a,t);}));
+})();
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const S={name:null,data:null,filter:"all",search:"",dirty:false,saveTimer:null,job:{since:0,poll:null},lb:{idx:-1,list:[]},mp3total:0,info:{}};
-const SLIDERS=[["straighten_deg","📐 Raddrizza",-15,15,0.1,"°"],["adj_shadows","🌘 Ombre",-0.5,1.0,0.01,""],["adj_exposure","☀ Esposizione",-1,1,0.01,""],["adj_contrast","◐ Contrasto",-1,1,0.01,""],["adj_saturation","🌈 Saturazione",-1,1,0.01,""],["adj_temperature","🌡 Temperatura",-1,1,0.01,""]];
+const SLIDERS=[["straighten_deg",T("📐 Raddrizza"),-15,15,0.1,"°"],["adj_shadows",T("🌘 Ombre"),-0.5,1.0,0.01,""],["adj_exposure",T("☀ Esposizione"),-1,1,0.01,""],["adj_contrast",T("◐ Contrasto"),-1,1,0.01,""],["adj_saturation",T("🌈 Saturazione"),-1,1,0.01,""],["adj_temperature",T("🌡 Temperatura"),-1,1,0.01,""]];
 const EDIT_KEYS=["rotate_deg","straighten_deg","adj_auto","adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature"];
 
 function toast(msg,ms=2600){const t=$("#toast");t.textContent=msg;t.style.display="block";clearTimeout(t._h);t._h=setTimeout(()=>t.style.display="none",ms);}
-async function api(path,opts){const r=await fetch(path,opts);const ct=r.headers.get("content-type")||"";const j=ct.includes("json")?await r.json():null;if(!r.ok||(j&&j.ok===false))throw new Error((j&&j.error)||("HTTP "+r.status));return j;}
+async function api(path,opts){const r=await fetch(path,opts);const ct=r.headers.get("content-type")||"";const j=ct.includes("json")?await r.json():null;if(!r.ok||(j&&j.ok===false))throw new Error((j&&TD(j.error))||("HTTP "+r.status));return j;}
 const post=(p,b)=>api(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});
 let modalZ=50;  // l'ultima finestra aperta sta sempre sopra alle altre
 function openModal(id){const m=$("#"+id);m.style.zIndex=String(++modalZ);m.classList.add("show");}
@@ -1416,7 +1484,7 @@ function showEmpty(){$("#empty").style.display="block";$("#proj").style.display=
 // select: nome del progetto da aprire; senza select resta aperto quello corrente (se e' ancora nella cartella)
 async function loadList(select){
   const j=await api("/api/manifests");S.info.workdir=j.workdir;S.list=j;$("#wd").textContent=j.workdir;
-  const sel=$("#projsel");sel.innerHTML=`<option value="">— scegli progetto —</option>`;
+  const sel=$("#projsel");sel.innerHTML=`<option value="">${T("— scegli progetto —")}</option>`;
   j.manifests.forEach(m=>{const o=document.createElement("option");o.value=m.name;o.textContent=`${m.name} — ${m.included}/${m.entries}${m.output_exists?" 🎬":""}`;sel.appendChild(o);});
   const want=select||S.name;
   if(!want||!j.manifests.some(m=>m.name===want)){sel.value="";showEmpty();return j;}
@@ -1424,29 +1492,29 @@ async function loadList(select){
   if(want!==S.name||select)await openProject(want);
   return j;
 }
-const fmtDate=t=>{try{return new Date(t*1000).toLocaleString("it-IT",{dateStyle:"medium",timeStyle:"short"});}catch(e){return"";}};
+const fmtDate=t=>{try{return new Date(t*1000).toLocaleString(LOCALE,{dateStyle:"medium",timeStyle:"short"});}catch(e){return"";}};
 async function openProjects(){
   let j;try{j=await loadList();}catch(e){toast(e.message);return;}
   $("#p-wd").textContent=j.workdir;
   const lg=j.legacy||[];$("#p-legacy").style.display=lg.length?"flex":"none";
-  $("#p-legacy").innerHTML=lg.length?`<span class="grow">⚠ ${lg.length} progett${lg.length===1?"o è":"i sono"} ancora nella cartella del codice (<code>${esc(j.code_dir)}</code>): ${lg.map(esc).join(", ")}</span><button class="pri" id="p-migrate">Sposta qui</button>`:"";
+  $("#p-legacy").innerHTML=lg.length?`<span class="grow">⚠ ${lg.length===1?T("Un progetto è ancora nella cartella del codice"):T`${lg.length} progetti sono ancora nella cartella del codice`} (<code>${esc(j.code_dir)}</code>): ${lg.map(esc).join(", ")}</span><button class="pri" id="p-migrate">${T("Sposta qui")}</button>`:"";
   if(lg.length)$("#p-migrate").onclick=migrateProjects;
   const last=localStorage.getItem("ms_last");
-  $("#p-recent").innerHTML=(j.recent||[]).length>1?`<span class="mute">Recenti:</span> `+j.recent.slice(1).map(r=>`<button data-wd="${esc(r)}" title="${esc(r)}">📁 ${esc(r.split(/[\\/]/).filter(Boolean).pop()||r)}</button>`).join(" "):"";
+  $("#p-recent").innerHTML=(j.recent||[]).length>1?`<span class="mute">${T("Recenti:")}</span> `+j.recent.slice(1).map(r=>`<button data-wd="${esc(r)}" title="${esc(r)}">📁 ${esc(r.split(/[\\/]/).filter(Boolean).pop()||r)}</button>`).join(" "):"";
   document.querySelectorAll("#p-recent button[data-wd]").forEach(b=>b.onclick=()=>setWorkdir(b.dataset.wd));
   $("#p-list").innerHTML=j.manifests.length?j.manifests.map(m=>`<div class="pitem${m.name===S.name?" cur":""}" data-n="${esc(m.name)}">
       <div style="font-size:22px">${m.output_exists?"🎬":"🗂"}</div>
-      <div class="g"><div class="t">${esc(m.title||m.name)} <span class="mute" style="font-weight:400">${esc(m.name)}</span>${m.name===last&&m.name!==S.name?' <span class="badge">ultimo aperto</span>':""}</div>
-      <div class="m">📁 ${esc(m.media_dir||"(nessuna cartella media)")}</div>
-      <div class="m">${m.included}/${m.entries} nel video • modificato ${esc(fmtDate(m.mtime))}</div></div>
-      <button class="pri">Apri</button></div>`).join("")
-    :`<div class="mute" style="padding:12px">Nessun progetto in questa cartella. Cambia cartella oppure crea un nuovo progetto.</div>`;
+      <div class="g"><div class="t">${esc(m.title||m.name)} <span class="mute" style="font-weight:400">${esc(m.name)}</span>${m.name===last&&m.name!==S.name?` <span class="badge">${T("ultimo aperto")}</span>`:""}</div>
+      <div class="m">📁 ${esc(m.media_dir||T("(nessuna cartella media)"))}</div>
+      <div class="m">${T`${m.included}/${m.entries} nel video • modificato ${esc(fmtDate(m.mtime))}`}</div></div>
+      <button class="pri">${T("Apri")}</button></div>`).join("")
+    :`<div class="mute" style="padding:12px">${T("Nessun progetto in questa cartella. Cambia cartella oppure crea un nuovo progetto.")}</div>`;
   document.querySelectorAll("#p-list .pitem").forEach(d=>d.onclick=async()=>{closeModal("m-proj");await loadList(d.dataset.n);});
   openModal("m-proj");
 }
 async function setWorkdir(path,create){
   try{if(S.dirty&&S.name)await save();const r=await post("/api/workdir",{path,create:!!create});S.name=null;S.data=null;S.dirty=false;
-    toast("Cartella progetti: "+r.workdir);await openProjects();}catch(e){toast(e.message,4000);}
+    toast(T("Cartella progetti: ")+r.workdir);await openProjects();}catch(e){toast(e.message,4000);}
 }
 async function openProjectFile(path){
   try{if(S.dirty&&S.name)await save();const r=await post("/api/open-project",{path});S.name=null;closeModal("m-browse");closeModal("m-proj");await loadList(r.name);}
@@ -1458,51 +1526,51 @@ $("#p-openfile").onclick=()=>browse("project",null);
 $("#p-new").onclick=()=>{closeModal("m-proj");openNew();};
 $("#p-roots").onclick=openRoots;
 async function migrateProjects(){
-  try{const r=await post("/api/migrate",{});toast(`Spostati ${r.moved.length} progetti${r.outputs.length?` e ${r.outputs.length} file video`:""} in ${r.dst}`+(r.errors.length?" — errori: "+r.errors.join("; "):""),6000);await openProjects();}
+  try{const r=await post("/api/migrate",{});toast((r.outputs.length?T`Spostati ${r.moved.length} progetti e ${r.outputs.length} file video in ${r.dst}`:T`Spostati ${r.moved.length} progetti in ${r.dst}`)+(r.errors.length?T(" — errori: ")+r.errors.join("; "):""),6000);await openProjects();}
   catch(e){toast(e.message,5000);}
 }
-function rootRow(r){return `<div class="row rrow"><input type="text" class="r-name" style="width:130px" placeholder="NOME" value="${esc(r.name||"")}"><input type="text" class="r-path grow" placeholder="/percorso/assoluto" value="${esc(r.path||"")}">${r.path?(r.exists?'<span class="badge ok">✓</span>':'<span class="badge warn" title="Cartella non trovata su questo PC">✗</span>'):""}<button class="r-del" title="Rimuovi">🗑</button></div>`;}
+function rootRow(r){return `<div class="row rrow"><input type="text" class="r-name" style="width:130px" placeholder="${T("NOME")}" value="${esc(r.name||"")}"><input type="text" class="r-path grow" placeholder="${T("/percorso/assoluto")}" value="${esc(r.path||"")}">${r.path?(r.exists?'<span class="badge ok">✓</span>':`<span class="badge warn" title="${T("Cartella non trovata su questo PC")}">✗</span>`):""}<button class="r-del" title="${T("Rimuovi")}">🗑</button></div>`;}
 function bindRootRows(){document.querySelectorAll("#r-list .r-del").forEach(b=>b.onclick=()=>b.closest(".rrow").remove());}
 async function openRoots(){
   try{const j=await api("/api/media-roots");$("#r-list").innerHTML=(j.roots.length?j.roots:[{}]).map(rootRow).join("");bindRootRows();
-    $("#r-info").innerHTML=`Cartella dati (progetti): <code>${esc(j.data_dir)}</code> • cartella del codice: <code>${esc(j.code_dir)}</code>`;openModal("m-roots");}
+    $("#r-info").innerHTML=T`Cartella dati (progetti): <code>${esc(j.data_dir)}</code> • cartella del codice: <code>${esc(j.code_dir)}</code>`;openModal("m-roots");}
   catch(e){toast(e.message);}
 }
 $("#r-add").onclick=()=>{$("#r-list").insertAdjacentHTML("beforeend",rootRow({}));bindRootRows();};
 $("#r-save").onclick=async()=>{
   const roots=[...document.querySelectorAll("#r-list .rrow")].map(d=>({name:d.querySelector(".r-name").value.trim(),path:d.querySelector(".r-path").value.trim()}));
-  try{if(S.dirty&&S.name)await save();await post("/api/media-roots",{roots});closeModal("m-roots");toast("Radici media salvate");if(S.name)await openProject(S.name);}catch(e){toast(e.message,5000);}
+  try{if(S.dirty&&S.name)await save();await post("/api/media-roots",{roots});closeModal("m-roots");toast(T("Radici media salvate"));if(S.name)await openProject(S.name);}catch(e){toast(e.message,5000);}
 };
 async function openProject(name){
   if(S.dirty&&S.name)await save();
-  const r=await fetch("/api/manifest?name="+encodeURIComponent(name));if(!r.ok){toast("Progetto non leggibile");return;}
+  const r=await fetch("/api/manifest?name="+encodeURIComponent(name));if(!r.ok){toast(T("Progetto non leggibile"));return;}
   S.data=await r.json();S.name=name;S.dirty=false;try{localStorage.setItem("ms_last",name);}catch(e){}
   S.data.entries=S.data.entries||[];S.data.options=S.data.options||{};
   $("#proj").style.display="block";
   $("#f-media").value=S.data.media_dir||"";$("#f-music").value=S.data.music_dir||"";$("#f-output").value=S.data.output||"";
   const L=S.data._local||{};const mw=$("#f-mwarn");
-  if(S.data.media_dir&&L.media_dir_exists===false){mw.textContent="⚠ non trovata su questo PC";mw.style.display="";}
-  else if(L.missing){mw.textContent=`⚠ ${L.missing}/${L.media} file non trovati`;mw.style.display="";}
+  if(S.data.media_dir&&L.media_dir_exists===false){mw.textContent=T("⚠ non trovata su questo PC");mw.style.display="";}
+  else if(L.missing){mw.textContent=T`⚠ ${L.missing}/${L.media} file non trovati`;mw.style.display="";}
   else mw.style.display="none";
   $("#f-title").value=S.data.title||"";$("#f-subtitle").value=S.data.subtitle||"";
   $("#f-place").value=opt("place_detail","localita");placeExample();
   $("#f-rec").checked=opt("recursive",true)!==false;$("#f-noraw").checked=!opt("include_raw",false);
-  $("#btn-fit").textContent=`⏱ Adatta foto MP3 (${opt("min_photo_dur",3)}-${opt("max_photo_dur",5)}s)`;
+  $("#btn-fit").textContent=T`⏱ Adatta foto MP3 (${opt("min_photo_dur",3)}-${opt("max_photo_dur",5)}s)`;
   render();checkOutput();mp3Duration();setSaveState();
 }
 const opt=(k,d)=>{const v=S.data&&S.data.options?S.data.options[k]:undefined;return v===undefined||v===null||v===""?d:v;};
 function markDirty(){S.dirty=true;setSaveState();clearTimeout(S.saveTimer);S.saveTimer=setTimeout(save,1200);}
-function setSaveState(){$("#savestate").textContent=S.dirty?"● modifiche non salvate":(S.name?"✓ salvato":"");}
+function setSaveState(){$("#savestate").textContent=S.dirty?T("● modifiche non salvate"):(S.name?T("✓ salvato"):"");}
 async function save(){
   if(!S.name||!S.data)return;clearTimeout(S.saveTimer);
   S.data.title=$("#f-title").value;S.data.subtitle=$("#f-subtitle").value;S.data.music_dir=$("#f-music").value.trim();S.data.output=$("#f-output").value.trim();
-  try{await post("/api/manifest",{name:S.name,data:S.data});S.dirty=false;setSaveState();}catch(e){toast("Errore salvataggio: "+e.message);}
+  try{await post("/api/manifest",{name:S.name,data:S.data});S.dirty=false;setSaveState();}catch(e){toast(T("Errore salvataggio: ")+e.message);}
 }
 ["f-title","f-subtitle"].forEach(id=>$("#"+id).addEventListener("input",markDirty));
 function placeLabel(e,d){const loc=e.location_name||"";if(!d||d==="localita"||e.kind==="map"||(e.user_edits||[]).includes("location_name")||loc.startsWith("In navigazione")||!e.city_name)return loc;
   const same=(a,b)=>a&&b&&a.trim().toLowerCase()===b.trim().toLowerCase();const c=e.city_name,p=e.country||"";if(d==="paese")return p||c;
   const parts=(d==="quartiere"&&e.district&&!same(e.district,c))?[e.district]:[];parts.push(c);if(p&&!same(p,c))parts.push(p);return parts.join(", ");}
-function placeExample(){const e=(S.data.entries||[]).find(x=>x.kind!=="map"&&x.city_name&&(x.location_name||"").includes(" • "))||(S.data.entries||[]).find(x=>x.kind!=="map"&&x.city_name);$("#place-ex").textContent=e?"es. "+placeLabel(e,$("#f-place").value):"";}
+function placeExample(){const e=(S.data.entries||[]).find(x=>x.kind!=="map"&&x.city_name&&(x.location_name||"").includes(" • "))||(S.data.entries||[]).find(x=>x.kind!=="map"&&x.city_name);$("#place-ex").textContent=e?T("es. ")+placeLabel(e,$("#f-place").value):"";}
 $("#f-place").addEventListener("change",()=>{S.data.options=S.data.options||{};S.data.options.place_detail=$("#f-place").value;placeExample();markDirty();});
 $("#f-music").addEventListener("change",()=>{markDirty();mp3Duration();});
 $("#f-output").addEventListener("input",()=>{markDirty();clearTimeout(S._oc);S._oc=setTimeout(checkOutput,350);});
@@ -1514,16 +1582,16 @@ async function checkOutput(inputId="f-output",badgeId="outbadge",btnId="btn-open
   const v=$("#"+inputId).value.trim();const b=$("#"+badgeId);const btn=btnId?$("#"+btnId):null;
   if(!v){b.textContent="–";b.className="badge";if(btn)btn.style.display="none";return null;}
   try{const j=await api("/api/check-output?path="+encodeURIComponent(v));
-    if(j.exists){b.textContent=`⚠ Esiste già (${j.size_mb} MB)`;b.className="badge warn";if(btn){btn.style.display="";btn.onclick=()=>showVideo(j.path);}}
-    else{b.textContent="✓ Nuovo file";b.className="badge ok";if(btn)btn.style.display="none";}
+    if(j.exists){b.textContent=T`⚠ Esiste già (${j.size_mb} MB)`;b.className="badge warn";if(btn){btn.style.display="";btn.onclick=()=>showVideo(j.path);}}
+    else{b.textContent=T("✓ Nuovo file");b.className="badge ok";if(btn)btn.style.display="none";}
     return j;}catch(e){b.textContent="?";return null;}
 }
 async function mp3Duration(){
   const d=$("#f-music").value.trim();const b=$("#mp3info");
-  if(!d){b.textContent="nessun MP3";S.mp3total=0;estimate();return;}
+  if(!d){b.textContent=T("nessun MP3");S.mp3total=0;estimate();return;}
   b.textContent="⏳";
   try{const j=await api("/api/mp3-duration?dir="+encodeURIComponent(d));S.mp3total=j.total;b.textContent=`${j.count} MP3 • ${fmtT(j.total)}`;b.title=j.files.map(f=>f.name+" "+fmtT(f.duration)).join("\n");}
-  catch(e){b.textContent="errore";S.mp3total=0;}
+  catch(e){b.textContent=T("errore");S.mp3total=0;}
   estimate();
 }
 function timelineDur(){
@@ -1533,12 +1601,12 @@ function timelineDur(){
 function estimate(){
   if(!S.data)return;const t=timelineDur();const inc=S.data.entries.filter(inVideo);
   const np=inc.filter(e=>e.kind==="photo").length,nv=inc.filter(e=>e.kind==="video").length,nm=inc.filter(e=>e.kind==="map").length;
-  let s=`Video ≈ ${fmtT(t)} • ${np} foto, ${nv} video, ${nm} mappe`;
-  if(S.mp3total>0){const d=t-S.mp3total;s+=` • musica ${fmtT(S.mp3total)} (${d>=0?"+":"−"}${fmtT(Math.abs(d))})`;}
+  let s=T`Video ≈ ${fmtT(t)} • ${np} foto, ${nv} video, ${nm} mappe`;
+  if(S.mp3total>0){const d=t-S.mp3total;s+=T` • musica ${fmtT(S.mp3total)} (${d>=0?"+":"−"}${fmtT(Math.abs(d))})`;}
   $("#estimate").textContent=s;
 }
 $("#btn-fit").onclick=()=>{
-  if(!S.mp3total){toast("Imposta prima una cartella MP3 valida");return;}
+  if(!S.mp3total){toast(T("Imposta prima una cartella MP3 valida"));return;}
   const mn=+opt("min_photo_dur",3),mx=+opt("max_photo_dur",5);
   const inc=S.data.entries.filter(inVideo),ph=inc.filter(e=>e.kind==="photo");if(!ph.length)return;
   const other=inc.filter(e=>e.kind!=="photo");const fixed=8+other.reduce((a,e)=>a+(+e.duration||4),0);
@@ -1546,19 +1614,19 @@ $("#btn-fit").onclick=()=>{
   const clamped=Math.min(mx,Math.max(mn,per));
   ph.forEach(e=>{e.duration=Math.round(clamped*100)/100;addEdit(e,"duration");});
   markDirty();render();
-  toast(per<mn?`Troppe foto: ${clamped}s ciascuna, il video supera la musica. Escludi qualche foto.`:(per>mx?`Poche foto: ${clamped}s ciascuna, la musica sfumerà alla fine.`:`Foto a ${clamped.toFixed(2)}s: durata allineata agli MP3.`),4500);
+  toast(per<mn?T`Troppe foto: ${clamped}s ciascuna, il video supera la musica. Escludi qualche foto.`:(per>mx?T`Poche foto: ${clamped}s ciascuna, la musica sfumerà alla fine.`:T`Foto a ${clamped.toFixed(2)}s: durata allineata agli MP3.`),4500);
 };
 
 // ---------- griglia ----------
 const hasCrop=e=>Array.isArray(e.crop_rect)&&e.crop_rect.length===4;
 const isEdited=e=>e.rotate_deg||hasCrop(e)||Math.abs(e.straighten_deg-(e.auto_tilt_deg||0))>0.01||e.adj_auto===true||e.adj_auto===false||["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature"].some(k=>Math.abs(+e[k]||0)>0.001)||(e.user_edits||[]).length>0;
 function placeHtml(e){if(!e.city_name)return"";const t=(e.district?e.district+", ":"")+e.city_name;
-  if(e.location_source==="dedotto_tempo")return `<span title="Luogo dedotto da un altro media vicino nel tempo (questo file non ha GPS)">≈ ${esc(t)}</span>`;
-  return `<span title="${esc([e.subdivision,e.device,e.gps_accuracy_m?("precisione GPS ±"+Math.round(e.gps_accuracy_m)+" m"):""].filter(Boolean).join(" • "))}">${esc(t)}</span>`;}
-const FILTERS=[["all","Tutti",e=>true],["in","Nel video",e=>inVideo(e)],["out","Escluse",e=>!inVideo(e)],["flt","Fuori filtro",e=>!!filterReason(e)],["smile","Sorrisi",e=>e.smile_score>=0.5],["animal","Animali",e=>e.animal_prob>=0.4],["mod","Modificate",isEdited],["video","Video",e=>e.kind==="video"],["map","Mappe",e=>e.kind==="map"],["note","Note",e=>!!(e.note||"").trim()],["time","Orario corretto",e=>timeCorrected(e)]];
+  if(e.location_source==="dedotto_tempo")return `<span title="${T("Luogo dedotto da un altro media vicino nel tempo (questo file non ha GPS)")}">≈ ${esc(t)}</span>`;
+  return `<span title="${esc([e.subdivision,e.device,e.gps_accuracy_m?T`precisione GPS ±${Math.round(e.gps_accuracy_m)} m`:""].filter(Boolean).join(" • "))}">${esc(t)}</span>`;}
+const FILTERS=[["all",T("Tutti"),e=>true],["in",T("Nel video"),e=>inVideo(e)],["out",T("Escluse"),e=>!inVideo(e)],["flt",T("Fuori filtro"),e=>!!filterReason(e)],["smile",T("Sorrisi"),e=>e.smile_score>=0.5],["animal",T("Animali"),e=>e.animal_prob>=0.4],["mod",T("Modificate"),isEdited],["video","Video",e=>e.kind==="video"],["map",T("Mappe"),e=>e.kind==="map"],["note",T("Note"),e=>!!(e.note||"").trim()],["time",T("Orario corretto"),e=>timeCorrected(e)]];
 function visible(){
   const f=FILTERS.find(x=>x[0]===S.filter)[2];const q=S.search.toLowerCase();
-  return S.data.entries.filter(e=>f(e)&&(!q||[e.rel_path,e.location_name,e.note,e.ai_note,e.city_name].join(" ").toLowerCase().includes(q)));
+  return S.data.entries.filter(e=>f(e)&&(!q||[e.rel_path,e.location_name,e.note,e.ai_note,TD(e.note),TD(e.ai_note),e.city_name].join(" ").toLowerCase().includes(q)));
 }
 function renderFilters(){
   updFilterBtn();
@@ -1574,25 +1642,25 @@ const thumbUrl=(e,size,orig)=>"/api/thumb?path="+encodeURIComponent(e.path)+"&si
 function noteHtml(e){
   const parts=[];if(e.note)parts.push(e.note);if(e.ai_note&&!(e.note||"").includes(e.ai_note))parts.push(e.ai_note);
   const forced=(e.note||"").startsWith("✓ Forzata");const why=e.include?filterReason(e):"";
-  return `<div class="note ${forced?"forced":""}">${why?`<span class="flt">⛔ ${esc(why)}</span>${parts.length?" • ":""}`:""}${esc(parts.join(" • "))}</div>`;
+  return `<div class="note ${forced?"forced":""}">${why?`<span class="flt">⛔ ${esc(TD(why))}</span>${parts.length?" • ":""}`:""}${esc(parts.map(TD).join(" • "))}</div>`;
 }
 function cardHtml(e,i){
-  const tags=[];if(e.kind==="video")tags.push(`🎬 ${(+e.duration||0).toFixed(1)}s`);if(e.kind==="map")tags.push(e.map_manual?"🗺 mappa (tua)":"🗺 mappa");
+  const tags=[];if(e.kind==="video")tags.push(`🎬 ${(+e.duration||0).toFixed(1)}s`);if(e.kind==="map")tags.push(e.map_manual?T("🗺 mappa (tua)"):T("🗺 mappa"));
   if(e.smile_score>=0.5)tags.push(`😊 ${e.smile_score.toFixed(2)}`);if(e.animal_prob>=0.4)tags.push(`🐾 ${e.animal_prob.toFixed(2)}`);
   if(e.face_count)tags.push(`👤${e.face_count}`);if(e.is_v1)tags.push("v1");if(isEdited(e)&&e.kind==="photo")tags.push("✎");
   const why=filterReason(e);
-  const bar=why&&e.include?`<div class="bar flt" title="Fuori filtro: ${esc(why)}">⛔ FUORI FILTRO <button data-act="toggle" title="Mettilo nel video anche se il filtro lo esclude">+ Forza</button></div>`
-    :e.include?`<div class="bar in">✓ NEL VIDEO${e.filter_override&&filterActive(S.data.media_filter)?" (forzata)":""} <button data-act="toggle">Escludi</button></div>`:`<div class="bar out">✕ ESCLUSA <button data-act="toggle">+ Forza nel video</button></div>`;
-  const th=e.kind==="map"?`<div class="mapth" style="position:relative"><div style="font-size:28px">🗺</div><div>${esc(e.location_name)}</div><div class="mute">${esc(Math.round(e.distance_km||0).toLocaleString("it-IT"))} km</div>${mapPreviewUrl(e)?`<img class="mapimg" loading="lazy" src="${mapPreviewUrl(e,480)}" alt="" onerror="this.remove()">`:""}</div>`:`<img loading="lazy" src="${thumbUrl(e,360)}" alt="">`;
+  const bar=why&&e.include?`<div class="bar flt" title="${T`Fuori filtro: ${esc(TD(why))}`}">⛔ ${T("FUORI FILTRO")} <button data-act="toggle" title="${T("Mettilo nel video anche se il filtro lo esclude")}">${T("+ Forza")}</button></div>`
+    :e.include?`<div class="bar in">${T("✓ NEL VIDEO")}${e.filter_override&&filterActive(S.data.media_filter)?T(" (forzata)"):""} <button data-act="toggle">${T("Escludi")}</button></div>`:`<div class="bar out">${T("✕ ESCLUSA")} <button data-act="toggle">${T("+ Forza nel video")}</button></div>`;
+  const th=e.kind==="map"?`<div class="mapth" style="position:relative"><div style="font-size:28px">🗺</div><div>${esc(e.location_name)}</div><div class="mute">${esc(Math.round(e.distance_km||0).toLocaleString(LOCALE))} km</div>${mapPreviewUrl(e)?`<img class="mapimg" loading="lazy" src="${mapPreviewUrl(e,480)}" alt="" onerror="this.remove()">`:""}</div>`:`<img loading="lazy" src="${thumbUrl(e,360)}" alt="">`;
   return `<div class="card ${inVideo(e)?"":"excl"}" data-i="${i}">${bar}<div class="th" data-act="open">${th}<div class="tags">${tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div></div>
-  <div class="body"><div class="name" title="${esc(e.path)}">${esc(e.rel_path||e.location_name)} ${e.timestamp?"• "+(timeCorrected(e)?`<span title="Orario corretto (originale: ${esc((e.timestamp_orig||"").replace("T"," "))})">🕒 </span>`:"")+esc(e.timestamp.replace("T"," ").slice(0,16)):""}</div>
-  <input type="text" class="loc" data-act="loc" value="${esc(e.location_name)}" placeholder="📍 Località">
-  <div class="meta">⏱ <input type="number" step="0.5" min="0.5" max="60" data-act="dur" value="${(+e.duration||0).toFixed(2)}"> s <button class="addmap" data-act="addmap" title="Inserisci una mappa subito dopo questo elemento (tra questo e il successivo)">🗺＋</button><span style="flex:1"></span>${placeHtml(e)}</div>${noteHtml(e)}</div></div>`;
+  <div class="body"><div class="name" title="${esc(e.path)}">${esc(e.rel_path||e.location_name)} ${e.timestamp?"• "+(timeCorrected(e)?`<span title="${T`Orario corretto (originale: ${esc((e.timestamp_orig||"").replace("T"," "))})`}">🕒 </span>`:"")+esc(e.timestamp.replace("T"," ").slice(0,16)):""}</div>
+  <input type="text" class="loc" data-act="loc" value="${esc(e.location_name)}" placeholder="${T("📍 Località")}">
+  <div class="meta">⏱ <input type="number" step="0.5" min="0.5" max="60" data-act="dur" value="${(+e.duration||0).toFixed(2)}"> s <button class="addmap" data-act="addmap" title="${T("Inserisci una mappa subito dopo questo elemento (tra questo e il successivo)")}">🗺＋</button><span style="flex:1"></span>${placeHtml(e)}</div>${noteHtml(e)}</div></div>`;
 }
 function render(){
   if(!S.data)return;syncFilterCache();renderFilters();estimate();
   const vis=visible();const idx=new Map(S.data.entries.map((e,i)=>[e,i]));
-  $("#grid").innerHTML=vis.map(e=>cardHtml(e,idx.get(e))).join("")||`<div class="mute">Nessun elemento per questo filtro.</div>`;
+  $("#grid").innerHTML=vis.map(e=>cardHtml(e,idx.get(e))).join("")||`<div class="mute">${T("Nessun elemento per questo filtro.")}</div>`;
 }
 function addEdit(e,f){e.user_edits=e.user_edits||[];if(!e.user_edits.includes(f))e.user_edits.push(f);}
 function setInclude(e,inc,override=true){
@@ -1616,7 +1684,7 @@ $("#grid").addEventListener("change",ev=>{
 });
 $("#search").addEventListener("input",ev=>{S.search=ev.target.value;clearTimeout(S._st);S._st=setTimeout(render,180);});
 $("#bulk-in").onclick=()=>{const ov=S.filter==="flt";visible().forEach(e=>setInclude(e,true,ov));markDirty();render();
-  if(!ov&&visible().some(e=>filterReason(e)))toast("I media fuori filtro restano fuori: per forzarli usa la vista «Fuori filtro» o cambia il filtro.",4500);};
+  if(!ov&&visible().some(e=>filterReason(e)))toast(T("I media fuori filtro restano fuori: per forzarli usa la vista «Fuori filtro» o cambia il filtro."),4500);};
 $("#bulk-out").onclick=()=>{visible().forEach(e=>setInclude(e,false));markDirty();render();};
 $("#bulk-dur-btn").onclick=()=>{const v=+$("#bulk-dur").value;if(!(v>0))return;visible().filter(e=>e.kind!=="video").forEach(e=>{e.duration=v;addEdit(e,"duration");});markDirty();render();};
 
@@ -1649,7 +1717,7 @@ function setMapEnds(m,a,b){
   m.city_name=(b||a||{}).name||"";m.country=(b||a||{}).country||"";
 }
 function insertMapAfter(e){
-  if(!S.data.entries.some(hasLL)){toast("Nessuna foto o video con posizione GPS: aggiungi prima un luogo dal pannello della mappa.",5000);}
+  if(!S.data.entries.some(hasLL)){toast(T("Nessuna foto o video con posizione GPS: aggiungi prima un luogo dal pannello della mappa."),5000);}
   const L=S.data.entries;const i=L.indexOf(e);let j=i+1;while(j<L.length&&L[j].kind==="map")j++;
   const next=L[j]||null;
   const m={id:"mapu_"+Date.now().toString(36)+Math.random().toString(36).slice(2,6),kind:"map",path:"",rel_path:"",include:true,
@@ -1657,7 +1725,7 @@ function insertMapAfter(e){
   const a=e.kind==="map"?(e.map_to||placeNear(i,-1)):placeNear(i,-1);const b=next?placeNear(j,1):a;
   setMapEnds(m,a,b);L.splice(i+1,0,m);markDirty();
   if(S.filter!=="all"&&S.filter!=="in"&&S.filter!=="map")S.filter="all";
-  render();openLB(m);toast("Mappa inserita: scegli partenza e arrivo nel pannello a destra.",4000);
+  render();openLB(m);toast(T("Mappa inserita: scegli partenza e arrivo nel pannello a destra."),4000);
 }
 function mapPreviewUrl(m,w){
   const a=m.map_from||m.map_to,b=m.map_to||m.map_from;if(!a||!b||a.lat==null||b.lat==null)return "";
@@ -1672,8 +1740,8 @@ function syncMapPanel(m){
   const pl=tripPlaces();const opt=(sel)=>pl.map(p=>`<option value="${esc(p.name)}"${sel&&sel.name===p.name?" selected":""}>${esc(p.name)}${p.country&&p.country!==p.name?" ("+esc(p.country)+")":""}</option>`).join("");
   $("#mp-from").innerHTML=opt(m.map_from);$("#mp-to").innerHTML=opt(m.map_to);
   $("#mp-title").value=(m.user_edits||[]).includes("location_name")?(m.location_name||""):"";
-  $("#mp-kind").textContent=m.map_manual?"inserita da te":"automatica tra due tappe";
-  $("#mp-del").textContent=m.map_manual?"🗑 Elimina questa mappa":"✕ Togli dal video (le mappe automatiche si escludono)";
+  $("#mp-kind").textContent=m.map_manual?T("inserita da te"):T("automatica tra due tappe");
+  $("#mp-del").textContent=m.map_manual?T("🗑 Elimina questa mappa"):T("✕ Togli dal video (le mappe automatiche si escludono)");
 }
 function mapChanged(m){markDirty();showLB();}
 $("#mp-from").onchange=()=>{const m=curLB();if(!m||m.kind!=="map")return;const pl=tripPlaces();setMapEnds(m,pl.find(p=>p.name===$("#mp-from").value),pl.find(p=>p.name===$("#mp-to").value)||m.map_to);addEdit(m,"map_from");addEdit(m,"map_to");addEdit(m,"distance_km");mapChanged(m);};
@@ -1682,16 +1750,16 @@ $("#mp-title").onchange=()=>{const m=curLB();if(!m||m.kind!=="map")return;const 
   if(v){m.location_name=v;addEdit(m,"location_name");}else{m.user_edits=(m.user_edits||[]).filter(f=>f!=="location_name");m.location_name=mapLabel(m.map_from,m.map_to);}mapChanged(m);};
 $("#mp-oadd").onclick=()=>{
   const name=$("#mp-oname").value.trim();const mm=$("#mp-ocoord").value.trim().match(/^(-?\d+(?:[.,]\d+)?)\s*[,; ]\s*(-?\d+(?:[.,]\d+)?)$/);
-  if(!name||!mm){toast("Scrivi un nome e le coordinate come “46.5286, 10.4533”.");return;}
-  const lat=+mm[1].replace(",","."),lon=+mm[2].replace(",",".");if(Math.abs(lat)>90||Math.abs(lon)>180){toast("Coordinate fuori scala.");return;}
+  if(!name||!mm){toast(T("Scrivi un nome e le coordinate come “46.5286, 10.4533”."));return;}
+  const lat=+mm[1].replace(",","."),lon=+mm[2].replace(",",".");if(Math.abs(lat)>90||Math.abs(lon)>180){toast(T("Coordinate fuori scala."));return;}
   S.data.custom_places=(S.data.custom_places||[]).filter(p=>p.name!==name);S.data.custom_places.push({name,lat,lon,country:""});
   $("#mp-oname").value="";$("#mp-ocoord").value="";$("#mp-other").open=false;markDirty();const m=curLB();if(m&&m.kind==="map")syncMapPanel(m);
-  toast(`“${name}” aggiunto: ora puoi sceglierlo come partenza o arrivo.`);
+  toast(T`“${name}” aggiunto: ora puoi sceglierlo come partenza o arrivo.`);
 };
 $("#mp-del").onclick=()=>{
   const m=curLB();if(!m||m.kind!=="map")return;
   if(!m.map_manual){setInclude(m,false);markDirty();syncLB();return;}
-  S.data.entries=S.data.entries.filter(x=>x!==m);markDirty();closeLB();toast("Mappa eliminata.");
+  S.data.entries=S.data.entries.filter(x=>x!==m);markDirty();closeLB();toast(T("Mappa eliminata."));
 };
 
 // ---------- lightbox + editor ----------
@@ -1708,7 +1776,7 @@ function showLB(){
   endCrop(false);const e=curLB();if(!e)return;const view=$("#lb-view");view.querySelectorAll("img,video,.mapth").forEach(n=>n.remove());
   if(e.kind==="photo"){const img=document.createElement("img");img.id="lb-img";img.src=thumbUrl(e,1600);img.onload=()=>$("#lb-spin").style.display="none";view.prepend(img);$("#lb-spin").style.display="block";}
   else if(e.kind==="video"){const v=document.createElement("video");v.controls=true;v.autoplay=true;v.src="/api/video?path="+encodeURIComponent(e.path)+"#t="+(+e.video_start||0);view.prepend(v);}
-  else{const d=document.createElement("div");d.className="mapth";d.style.minHeight="50vh";d.innerHTML=`<div style="font-size:48px">🗺</div><div>${esc(e.location_name)}</div><div>${Math.round(e.distance_km||0).toLocaleString("it-IT")} km</div>`;view.prepend(d);showMapPreview(e);}
+  else{const d=document.createElement("div");d.className="mapth";d.style.minHeight="50vh";d.innerHTML=`<div style="font-size:48px">🗺</div><div>${esc(e.location_name)}</div><div>${Math.round(e.distance_km||0).toLocaleString(LOCALE)} km</div>`;view.prepend(d);showMapPreview(e);}
   $("#lb-map").style.display=e.kind==="map"?"flex":"none";if(e.kind==="map")syncMapPanel(e);
   $("#lb-edit").style.display=e.kind==="photo"?"block":"none";$("#lb-time").style.display=e.kind==="map"?"none":"flex";syncLB();
 }
@@ -1716,20 +1784,20 @@ function syncLB(){
   const e=curLB();if(!e)return;syncFilterCache();$("#lb-name").textContent=(e.rel_path||e.location_name)+`  (${S.lb.idx+1}/${S.lb.list.length})`;
   const why=filterReason(e);
   const inc=inVideo(e),ib=$("#lb-inc"),is=$("#lb-incside");
-  ib.className=inc?"on":why&&e.include?"flt":"off";ib.textContent=inc?"✓ Nel video":why&&e.include?"⛔ Fuori filtro":"✕ Esclusa";
-  is.className="grow "+(inc?"on":"off");is.textContent=inc?"✕ Escludi dal video":why&&e.include?"＋ Forza nel video":"＋ Includi nel video";
-  $("#lb-status").innerHTML=why&&e.include?`<span class="badge warn" title="${esc(why)}">⛔ FUORI FILTRO: ${esc(why)}</span>`:e.include?`<span class="badge ok">✓ NEL VIDEO</span>`:`<span class="badge warn">✕ ESCLUSA</span>`;
-  $("#lb-info").innerHTML=esc([e.location_name,e.timestamp&&e.timestamp.replace("T"," "),e.kind!=="map"?"📷 "+(e.device||e._dev||"fotocamera: …"):"",e.kind==="photo"?`qualità ${(+e.quality_score||0).toFixed(2)} • nitidezza ${(+e.sharpness||0).toFixed(2)} • esposizione ${(+e.exposure||0).toFixed(2)}`:"",e.face_count?`volti ${e.face_count} • sorriso ${(+e.smile_score).toFixed(2)}`:"",e.animal_prob>=0.2?`animale ${(+e.animal_prob).toFixed(2)}`:"",e.auto_tilt_deg?`inclinazione stimata ${(+e.auto_tilt_deg).toFixed(1)}°`:"",e.ai_note,e.note].filter(Boolean).join("\n")).replace(/\n/g,"<br>");
-  if(e.kind!=="map"&&!e.device&&e._dev===undefined){e._dev="";api("/api/camera?path="+encodeURIComponent(e.path)).then(j=>{e._dev=j.device||"fotocamera sconosciuta";if(curLB()===e)syncLB();}).catch(()=>{e._dev="fotocamera sconosciuta";});}
+  ib.className=inc?"on":why&&e.include?"flt":"off";ib.textContent=inc?T("✓ Nel video"):why&&e.include?T("⛔ Fuori filtro"):T("✕ Esclusa");
+  is.className="grow "+(inc?"on":"off");is.textContent=inc?T("✕ Escludi dal video"):why&&e.include?T("＋ Forza nel video"):T("＋ Includi nel video");
+  $("#lb-status").innerHTML=why&&e.include?`<span class="badge warn" title="${esc(TD(why))}">⛔ ${T("FUORI FILTRO")}: ${esc(TD(why))}</span>`:e.include?`<span class="badge ok">${T("✓ NEL VIDEO")}</span>`:`<span class="badge warn">${T("✕ ESCLUSA")}</span>`;
+  $("#lb-info").innerHTML=esc([e.location_name,e.timestamp&&e.timestamp.replace("T"," "),e.kind!=="map"?"📷 "+(e.device||e._dev||T("fotocamera: …")):"",e.kind==="photo"?T`qualità ${(+e.quality_score||0).toFixed(2)} • nitidezza ${(+e.sharpness||0).toFixed(2)} • esposizione ${(+e.exposure||0).toFixed(2)}`:"",e.face_count?T`volti ${e.face_count} • sorriso ${(+e.smile_score).toFixed(2)}`:"",e.animal_prob>=0.2?T`animale ${(+e.animal_prob).toFixed(2)}`:"",e.auto_tilt_deg?T`inclinazione stimata ${(+e.auto_tilt_deg).toFixed(1)}°`:"",TD(e.ai_note),TD(e.note)].filter(Boolean).join("\n")).replace(/\n/g,"<br>");
+  if(e.kind!=="map"&&!e.device&&e._dev===undefined){e._dev="";api("/api/camera?path="+encodeURIComponent(e.path)).then(j=>{e._dev=j.device||T("fotocamera sconosciuta");if(curLB()===e)syncLB();}).catch(()=>{e._dev=T("fotocamera sconosciuta");});}
   syncTime(e);
   if(e.kind!=="photo")return;
   SLIDERS.forEach(([k,,,,,u])=>{$("#s-"+k).value=+e[k]||0;$("#v-"+k).textContent=(+e[k]||0).toFixed(k==="straighten_deg"?1:2)+u;});
-  $("#e-cropinfo").textContent=hasCrop(e)?"ritaglio attivo":"";$("#e-crop").classList.toggle("pri",hasCrop(e));
+  $("#e-cropinfo").textContent=hasCrop(e)?T("ritaglio attivo"):"";$("#e-crop").classList.toggle("pri",hasCrop(e));
   $("#e-auto").classList.toggle("pri",e.adj_auto===true);$("#e-noauto").checked=e.adj_auto===false;
 }
 function lbPreviewSoon(){clearTimeout(S._lp);S._lp=setTimeout(()=>{const e=curLB();const img=$("#lb-img");if(!e||!img)return;$("#lb-spin").style.display="block";img.src=thumbUrl(e,1600)+(S.crop?"&nocrop=1":"");},140);}
 function lbEdit(fn){const e=curLB();if(!e||e.kind!=="photo")return;fn(e);syncLB();lbPreviewSoon();markDirty();}
-function dropCropOnRotate(e){if(hasCrop(e)){e.crop_rect=null;addEdit(e,"crop_rect");toast("Ritaglio rimosso: dopo la rotazione rifallo con ✂ Ritaglia.",4500);}}
+function dropCropOnRotate(e){if(hasCrop(e)){e.crop_rect=null;addEdit(e,"crop_rect");toast(T("Ritaglio rimosso: dopo la rotazione rifallo con ✂ Ritaglia."),4500);}}
 $("#e-rl").onclick=()=>lbEdit(e=>{e.rotate_deg=((+e.rotate_deg||0)+270)%360;addEdit(e,"rotate_deg");dropCropOnRotate(e);});
 $("#e-rr").onclick=()=>lbEdit(e=>{e.rotate_deg=((+e.rotate_deg||0)+90)%360;addEdit(e,"rotate_deg");dropCropOnRotate(e);});
 $("#e-auto").onclick=()=>lbEdit(e=>{e.adj_auto=e.adj_auto===true?null:true;addEdit(e,"adj_auto");});
@@ -1777,7 +1845,7 @@ function endCrop(apply){
   if(apply!==false){
     const r=apply==="clear"?null:c.r;const full=!r||(r[0]<=0.001&&r[1]<=0.001&&r[2]>=0.998&&r[3]>=0.998);
     e.crop_rect=full?null:r.map(v=>Math.round(v*1e5)/1e5);addEdit(e,"crop_rect");markDirty();
-    toast(full?"Ritaglio rimosso.":"Ritaglio applicato (anche nel video).");
+    toast(full?T("Ritaglio rimosso."):T("Ritaglio applicato (anche nel video)."));
   }
   syncLB();lbPreviewSoon();
 }
@@ -1851,7 +1919,7 @@ function parseOffset(v){
   if(s.includes(":")){const p=s.split(":").map(x=>+x||0);while(p.length<3)p.push(0);return sign*(p[0]*3600+p[1]*60+p[2]);}
   const m=s.match(/^(?:(\d+(?:\.\d+)?)d)?(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?:in)?)?(?:(\d+(?:\.\d+)?)s)?$/);
   if(m&&(m[1]||m[2]||m[3]||m[4]))return sign*((+m[1]||0)*86400+(+m[2]||0)*3600+(+m[3]||0)*60+(+m[4]||0));
-  const n=+s;if(isNaN(n))throw new Error("Correzione non valida: "+v);return sign*n;
+  const n=+s;if(isNaN(n))throw new Error(T("Correzione non valida: ")+v);return sign*n;
 }
 function fmtOffset(sec){sec=Math.round(+sec||0);if(!sec)return"";const sg=sec<0?"-":"+";let a=Math.abs(sec);const d=Math.floor(a/86400);a%=86400;const h=Math.floor(a/3600);a%=3600;const m=Math.floor(a/60),x=a%60;
   return sg+(d?d+"d":"")+(h?h+"h":"")+(m?m+"m":"")+(x?x+"s":"");}
@@ -1876,38 +1944,38 @@ function afterTimeChange(e,msg){
   const moved=applyTimes();markDirty();
   if(e&&$("#lightbox").classList.contains("show")){S.lb.list=visible();S.lb.idx=S.lb.list.indexOf(e);if(S.lb.idx<0){S.lb.list=[e];S.lb.idx=0;}syncLB();}else render();
   const hasMaps=S.data.entries.some(x=>x.kind==="map");
-  toast(msg+(moved?" Timeline riordinata.":"")+(moved&&hasMaps?" Le mappe tra le tappe si aggiornano con 🔄 Ri-analizza.":""),moved&&hasMaps?6000:3500);
+  toast(msg+(moved?T(" Timeline riordinata."):"")+(moved&&hasMaps?T(" Le mappe tra le tappe si aggiornano con 🔄 Ri-analizza."):""),moved&&hasMaps?6000:3500);
 }
 function syncTime(e){
   if(e.kind==="map")return;effTs(e);
   const tl=mediaTimeline();const i=tl.indexOf(e);
   $("#t-dt").value=(e.timestamp||"").slice(0,19);
-  $("#t-pos").textContent=i>=0?`posizione ${i+1} di ${tl.length}`:"";
+  $("#t-pos").textContent=i>=0?T`posizione ${i+1} di ${tl.length}`:"";
   $("#t-prev").disabled=i<=0;$("#t-next").disabled=i<0||i>=tl.length-1;
   const off=devOffset(e),dev=devKey(e);
   $("#t-reset").style.display=e.timestamp_manual?"":"none";
-  const dr=$("#t-devreset");dr.style.display=off?"":"none";dr.textContent=`↩ Annulla correzione fotocamera (${fmtOffset(off)})`;
-  const n=[];if(e.timestamp_orig&&e.timestamp_orig!==e.timestamp)n.push("Originale: "+e.timestamp_orig.replace("T"," "));
-  if(e.timestamp_manual)n.push("orario impostato a mano");else if(off)n.push(`correzione fotocamera ${fmtOffset(off)}`);
-  n.push("📷 "+dev);$("#t-note").textContent=n.join(" • ");
+  const dr=$("#t-devreset");dr.style.display=off?"":"none";dr.textContent=T`↩ Annulla correzione fotocamera (${fmtOffset(off)})`;
+  const n=[];if(e.timestamp_orig&&e.timestamp_orig!==e.timestamp)n.push(T("Originale: ")+e.timestamp_orig.replace("T"," "));
+  if(e.timestamp_manual)n.push(T("orario impostato a mano"));else if(off)n.push(T`correzione fotocamera ${fmtOffset(off)}`);
+  n.push("📷 "+TD(dev));$("#t-note").textContent=n.join(" • ");
 }
-$("#t-one").onclick=()=>{const e=curLB();if(!e)return;const v=isoNorm($("#t-dt").value);if(!v||isNaN(isoDate(v))){toast("Data/ora non valida");return;}
-  effTs(e);e.timestamp_manual=v;afterTimeChange(e,"Orario aggiornato per questo file.");};
-$("#t-dev").onclick=()=>{const e=curLB();if(!e)return;const v=isoNorm($("#t-dt").value);if(!v||isNaN(isoDate(v))){toast("Data/ora non valida");return;}
-  effTs(e);if(!e.timestamp_orig){toast("Questo file non ha un orario originale: usa «Solo questo file»");return;}
+$("#t-one").onclick=()=>{const e=curLB();if(!e)return;const v=isoNorm($("#t-dt").value);if(!v||isNaN(isoDate(v))){toast(T("Data/ora non valida"));return;}
+  effTs(e);e.timestamp_manual=v;afterTimeChange(e,T("Orario aggiornato per questo file."));};
+$("#t-dev").onclick=()=>{const e=curLB();if(!e)return;const v=isoNorm($("#t-dt").value);if(!v||isNaN(isoDate(v))){toast(T("Data/ora non valida"));return;}
+  effTs(e);if(!e.timestamp_orig){toast(T("Questo file non ha un orario originale: usa «Solo questo file»"));return;}
   const dev=devKey(e),off=Math.round(isoDiff(v,e.timestamp_orig));S.data.time_offsets=S.data.time_offsets||{};
   if(off)S.data.time_offsets[dev]=off;else delete S.data.time_offsets[dev];e.timestamp_manual=null;
   const cnt=mediaTimeline().filter(x=>devKey(x)===dev).length;
-  afterTimeChange(e,off?`Spostati di ${fmtOffset(off)} i ${cnt} file di «${dev}».`:`Nessuna correzione per «${dev}».`);};
-$("#t-reset").onclick=()=>{const e=curLB();if(!e)return;e.timestamp_manual=null;afterTimeChange(e,"Ripristinato l'orario automatico del file.");};
-$("#t-devreset").onclick=()=>{const e=curLB();if(!e)return;const dev=devKey(e);if(S.data.time_offsets)delete S.data.time_offsets[dev];afterTimeChange(e,`Annullata la correzione di «${dev}».`);};
+  afterTimeChange(e,off?T`Spostati di ${fmtOffset(off)} i ${cnt} file di «${TD(dev)}».`:T`Nessuna correzione per «${TD(dev)}».`);};
+$("#t-reset").onclick=()=>{const e=curLB();if(!e)return;e.timestamp_manual=null;afterTimeChange(e,T("Ripristinato l'orario automatico del file."));};
+$("#t-devreset").onclick=()=>{const e=curLB();if(!e)return;const dev=devKey(e);if(S.data.time_offsets)delete S.data.time_offsets[dev];afterTimeChange(e,T`Annullata la correzione di «${TD(dev)}».`);};
 function moveBy(dir){
   const e=curLB();if(!e)return;applyTimes();const tl=mediaTimeline();const i=tl.indexOf(e);const j=i+dir;if(i<0||j<0||j>=tl.length)return;
   const nb=tl[j],far=tl[j+dir];let t;
   if(far&&far.timestamp&&nb.timestamp){const gap=isoDiff(nb.timestamp,far.timestamp);t=Math.abs(gap)>=2?isoAdd(far.timestamp,gap/2):isoAdd(nb.timestamp,dir);}
   else t=nb.timestamp?isoAdd(nb.timestamp,dir):null;
-  if(!t){toast("Il file vicino non ha un orario: impostalo a mano");return;}
-  e.timestamp_manual=t;afterTimeChange(e,dir<0?"Spostato prima.":"Spostato dopo.");
+  if(!t){toast(T("Il file vicino non ha un orario: impostalo a mano"));return;}
+  e.timestamp_manual=t;afterTimeChange(e,dir<0?T("Spostato prima."):T("Spostato dopo."));
 }
 $("#t-prev").onclick=()=>moveBy(-1);$("#t-next").onclick=()=>moveBy(1);
 $("#btn-times").onclick=()=>{
@@ -1915,15 +1983,15 @@ $("#btn-times").onclick=()=>{
   const offs=S.data.time_offsets||{};const fmt=t=>t?t.replace("T"," ").slice(0,16):"–";
   const rows=[...g.entries()].sort((a,b)=>b[1].length-a[1].length).map(([k,l])=>{const o=l.map(e=>e.timestamp_orig).filter(Boolean).sort();
     let off=0;try{off=parseOffset(offs[k]);}catch(_){}
-    return `<tr><td>${esc(k)}</td><td>${l.length}</td><td class="mute">${esc(fmt(o[0]))} → ${esc(fmt(o[o.length-1]))}</td><td><input type="text" data-dev="${esc(k)}" value="${esc(fmtOffset(off))}" placeholder="es. +1h"></td></tr>`;}).join("");
-  $("#t-devs").innerHTML=`<table><tr><th>Fotocamera / telefono</th><th>File</th><th>Orari originali</th><th>Correzione</th></tr>${rows}</table>`;
+    return `<tr><td>${esc(TD(k))}</td><td>${l.length}</td><td class="mute">${esc(fmt(o[0]))} → ${esc(fmt(o[o.length-1]))}</td><td><input type="text" data-dev="${esc(k)}" value="${esc(fmtOffset(off))}" placeholder="${T("es. +1h")}"></td></tr>`;}).join("");
+  $("#t-devs").innerHTML=`<table><tr><th>${T("Fotocamera / telefono")}</th><th>${T("File")}</th><th>${T("Orari originali")}</th><th>${T("Correzione")}</th></tr>${rows}</table>`;
   openModal("m-time");
 };
 $("#t-devs-apply").onclick=()=>{
   const offs={};try{document.querySelectorAll("#t-devs input[data-dev]").forEach(i=>{const v=parseOffset(i.value);if(v)offs[i.dataset.dev]=Math.round(v);});}
   catch(err){toast(err.message,4000);return;}
   S.data.time_offsets=offs;closeModal("m-time");const n=Object.keys(offs).length;
-  afterTimeChange(null,n?`Correzioni applicate a ${n} fotocamer${n===1?"a":"e"}.`:"Nessuna correzione d'orario attiva.");
+  afterTimeChange(null,n?(n===1?T("Correzioni applicate a una fotocamera."):T`Correzioni applicate a ${n} fotocamere.`):T("Nessuna correzione d'orario attiva."));
 };
 
 // ---------- filtro media (inclusione / esclusione) ----------
@@ -1951,16 +2019,16 @@ function filterReason(e,f){
 const inVideo=e=>e.include&&!filterReason(e);
 function syncFilterCache(){S._flt=S.data&&filterActive(S.data.media_filter)?normFilter(S.data.media_filter):null;}
 function updFilterBtn(){syncFilterCache();const b=$("#btn-filter");if(!b)return;const n=S._flt?S.data.entries.filter(e=>filterReason(e)).length:0;
-  b.classList.toggle("on",!!S._flt);b.textContent=S._flt?`⛔ Filtro media (${n} fuori)`:"⛔ Filtro media";}
+  b.classList.toggle("on",!!S._flt);b.textContent=S._flt?T`⛔ Filtro media (${n} fuori)`:T("⛔ Filtro media");}
 const FL={f:null};
-const dayLabel=d=>{const x=new Date(d+"T12:00:00");return isNaN(x)?d:x.toLocaleDateString("it-IT",{weekday:"short",day:"2-digit",month:"2-digit"});};
+const dayLabel=d=>{const x=new Date(d+"T12:00:00");return isNaN(x)?d:x.toLocaleDateString(LOCALE,{weekday:"short",day:"2-digit",month:"2-digit"});};
 function flRead(){
   const f=FL.f;f.enabled=$("#fl-on").checked;f.exclude_undated=$("#fl-undated").checked;
   const dt=(d,t)=>d?(t?d+"T"+t:d):"";f.date_from=dt($("#fl-from-d").value,$("#fl-from-t").value);f.date_to=dt($("#fl-to-d").value,$("#fl-to-t").value);
   f.exclude_ranges=[...document.querySelectorAll("#fl-ranges .frow")].map(r=>({from:r.querySelector(".rf").value,to:r.querySelector(".rt").value})).filter(r=>r.from||r.to);
 }
 function flChips(id,items,list,cls){ // items: [key,label,count,faded]
-  $(id).innerHTML=items.map(([k,l,c,fd])=>`<button data-k="${esc(k)}" class="${list.includes(k)?"off":""} ${fd?"out":""}" title="${list.includes(k)?"Escluso: clic per rimetterlo":"Clic per escludere"}">${esc(l)}<span class="cnt">${c}</span></button>`).join("")||`<span class="mute">—</span>`;
+  $(id).innerHTML=items.map(([k,l,c,fd])=>`<button data-k="${esc(k)}" class="${list.includes(k)?"off":""} ${fd?"out":""}" title="${list.includes(k)?T("Escluso: clic per rimetterlo"):T("Clic per escludere")}">${esc(l)}<span class="cnt">${c}</span></button>`).join("")||`<span class="mute">—</span>`;
   document.querySelectorAll(id+" button").forEach(b=>b.onclick=()=>{const k=b.dataset.k;const i=list.indexOf(k);if(i>=0)list.splice(i,1);else list.push(k);flRender();});
 }
 function flRender(){
@@ -1969,16 +2037,16 @@ function flRender(){
   const days=new Map();media.forEach(e=>{const d=(e.timestamp||"").slice(0,10);if(d)days.set(d,(days.get(d)||0)+1);});
   flChips("#fl-days",[...days.entries()].sort().map(([d,c])=>[d,dayLabel(d),c,(lo&&d+"T23:59:59.999"<lo)||(hi&&d+"T00:00:00">hi)]),f.exclude_days);
   const cnt=(fn)=>{const m=new Map();media.forEach(e=>{const k=fn(e);m.set(k,(m.get(k)||0)+1);});return [...m.entries()].sort((a,b)=>b[1]-a[1]);};
-  flChips("#fl-devs",cnt(devKey).map(([k,c])=>[k,k,c]),f.exclude_devices);
-  flChips("#fl-kinds",[["photo","📷 Foto",media.filter(e=>e.kind==="photo").length],["video","🎬 Video",media.filter(e=>e.kind==="video").length]],f.exclude_kinds);
+  flChips("#fl-devs",cnt(devKey).map(([k,c])=>[k,TD(k),c]),f.exclude_devices);
+  flChips("#fl-kinds",[["photo",T("📷 Foto"),media.filter(e=>e.kind==="photo").length],["video","🎬 Video",media.filter(e=>e.kind==="video").length]],f.exclude_kinds);
   const folders=cnt(folderKey);$("#fl-folders-box").style.display=folders.length>1||f.exclude_folders.length?"":"none";
-  flChips("#fl-folders",folders.map(([k,c])=>[k,k,c]),f.exclude_folders);
+  flChips("#fl-folders",folders.map(([k,c])=>[k,k===ROOT_FOLDER?TD(k):k,c]),f.exclude_folders);
   const out=media.filter(e=>filterReason(e,nf)),keep=media.filter(e=>!filterReason(e,nf));
   const inc=keep.filter(e=>e.include);
-  $("#fl-sum").textContent=nf.enabled?`Nel filtro ${keep.length} di ${media.length} media (${inc.filter(e=>e.kind==="photo").length} foto e ${inc.filter(e=>e.kind==="video").length} video nel video) • fuori filtro ${out.length}`:"Filtro disattivato: tutti i media seguono solo le tue scelte";
+  $("#fl-sum").textContent=nf.enabled?T`Nel filtro ${keep.length} di ${media.length} media (${inc.filter(e=>e.kind==="photo").length} foto e ${inc.filter(e=>e.kind==="video").length} video nel video) • fuori filtro ${out.length}`:T("Filtro disattivato: tutti i media seguono solo le tue scelte");
 }
 function flRangeRow(r){const d=document.createElement("div");d.className="frow";
-  d.innerHTML=`dal <input type="datetime-local" class="rf" value="${esc((r.from||"").slice(0,16))}"> al <input type="datetime-local" class="rt" value="${esc((r.to||"").slice(0,16))}"> <button title="Togli questa fascia">✕</button>`;
+  d.innerHTML=`${T("dal")} <input type="datetime-local" class="rf" value="${esc((r.from||"").slice(0,16))}"> ${T("al")} <input type="datetime-local" class="rt" value="${esc((r.to||"").slice(0,16))}"> <button title="${T("Togli questa fascia")}">✕</button>`;
   d.querySelector("button").onclick=()=>{d.remove();flRender();};d.querySelectorAll("input").forEach(i=>i.onchange=flRender);$("#fl-ranges").appendChild(d);}
 $("#btn-filter").onclick=()=>{
   if(!S.data)return;FL.f=normFilter(S.data.media_filter||{});const f=FL.f;
@@ -1996,24 +2064,24 @@ $("#fl-per-clear").onclick=()=>{["#fl-from-d","#fl-from-t","#fl-to-d","#fl-to-t"
 $("#fl-addrange").onclick=()=>{const ts=mediaTimeline().map(e=>e.timestamp).filter(Boolean).sort();const d=(ts[0]||"").slice(0,10);flRangeRow({from:d?d+"T12:00":"",to:d?d+"T14:00":""});flRender();};
 function flDone(msg){closeModal("m-filter");markDirty();syncFilterCache();
   const n=S.data.entries.filter(e=>filterReason(e)).length;render();
-  toast(msg||(S._flt?`Filtro applicato: ${n} media fuori filtro. Premi «⏱ Adatta foto MP3» per ricalcolare le durate, oppure 🔄 Ri-analizza per ripescare foto scartate per la musica e aggiornare le mappe.`:"Filtro disattivato."),7000);}
+  toast(msg||(S._flt?T`Filtro applicato: ${n} media fuori filtro. Premi «⏱ Adatta foto MP3» per ricalcolare le durate, oppure 🔄 Ri-analizza per ripescare foto scartate per la musica e aggiornare le mappe.`:T("Filtro disattivato.")),7000);}
 $("#fl-apply").onclick=()=>{flRead();const f=normFilter(FL.f);
-  for(const r of f.exclude_ranges)if(r.from&&r.to&&r.from>r.to){toast("Una fascia oraria finisce prima di iniziare",4000);return;}
-  if(f.date_from&&f.date_to&&fBound(f.date_from,false)>fBound(f.date_to,true)){toast("Il periodo finisce prima di iniziare",4000);return;}
+  for(const r of f.exclude_ranges)if(r.from&&r.to&&r.from>r.to){toast(T("Una fascia oraria finisce prima di iniziare"),4000);return;}
+  if(f.date_from&&f.date_to&&fBound(f.date_from,false)>fBound(f.date_to,true)){toast(T("Il periodo finisce prima di iniziare"),4000);return;}
   if(filterActive({...f,enabled:true}))S.data.media_filter=f;else delete S.data.media_filter;
   if(S.filter==="flt"&&!filterActive(S.data.media_filter))S.filter="all";flDone();};
-$("#fl-clear").onclick=()=>{delete S.data.media_filter;if(S.filter==="flt")S.filter="all";flDone("Filtro rimosso: contano solo le tue scelte su ogni file.");};
+$("#fl-clear").onclick=()=>{delete S.data.media_filter;if(S.filter==="flt")S.filter="all";flDone(T("Filtro rimosso: contano solo le tue scelte su ogni file."));};
 
 // ---------- opzioni cartella media (sottocartelle / RAW) ----------
 function mediaCountText(c,rec,noraw){
   c=c||{};const media=(c.media_here||0)+(rec?(c.media_sub||0):0);const raw=(c.raw_here||0)+(rec?(c.raw_sub||0):0);
-  let t=`Verranno letti ${media} foto/video${c.truncated?" (conteggio parziale)":""}`;
-  if(raw)t+=noraw?` • ${raw} RAW esclusi`:` + fino a ${raw} RAW (saltati quelli col JPEG accanto)`;
-  if(!rec&&(c.media_sub||c.raw_sub))t+=` • ${(c.media_sub||0)+(c.raw_sub||0)} file nelle sottocartelle ignorati`;
+  let t=T`Verranno letti ${media} foto/video`+(c.truncated?T(" (conteggio parziale)"):"");
+  if(raw)t+=noraw?T` • ${raw} RAW esclusi`:T` + fino a ${raw} RAW (saltati quelli col JPEG accanto)`;
+  if(!rec&&(c.media_sub||c.raw_sub))t+=T` • ${(c.media_sub||0)+(c.raw_sub||0)} file nelle sottocartelle ignorati`;
   return t;
 }
 function syncMediaOpt(){if(!S.data)return;S.data.options=S.data.options||{};S.data.options.recursive=$("#f-rec").checked;S.data.options.include_raw=!$("#f-noraw").checked;
-  markDirty();toast("Opzioni media cambiate: usa 🔄 Ri-analizza per rileggere la cartella");}
+  markDirty();toast(T("Opzioni media cambiate: usa 🔄 Ri-analizza per rileggere la cartella"));}
 $("#f-rec").addEventListener("change",syncMediaOpt);$("#f-noraw").addEventListener("change",syncMediaOpt);
 async function countNewMedia(){const d=$("#n-media").value.trim();if(!d){$("#n-mcount").textContent="";return;}
   try{const j=await api("/api/browse?kind=media&path="+encodeURIComponent(d));$("#n-mcount").textContent=mediaCountText(j.counts,$("#n-rec").checked,$("#n-noraw").checked);}catch(e){$("#n-mcount").textContent="";}}
@@ -2025,14 +2093,14 @@ function browseWill(){if(B.kind==="media")$("#b-will").textContent=mediaCountTex
 let B={kind:"media",target:null,path:""};
 async function browse(kind,target){
   B={kind,target,path:""};let cur=target?$("#"+target).value.trim():"";if(!cur&&(kind==="workdir"||kind==="project"))cur=S.info.workdir||"";
-  $("#b-title").textContent={media:"📁 Scegli la cartella dei media",mp3:"🎵 Scegli la cartella degli MP3",output:"🎬 Scegli dove salvare il video",
-    workdir:"📂 Scegli la cartella dei progetti",project:"📄 Apri un progetto .json"}[kind];
+  $("#b-title").textContent={media:T("📁 Scegli la cartella dei media"),mp3:T("🎵 Scegli la cartella degli MP3"),output:T("🎬 Scegli dove salvare il video"),
+    workdir:T("📂 Scegli la cartella dei progetti"),project:T("📄 Apri un progetto .json")}[kind];
   $("#b-mp4wrap").style.display=kind==="output"?"block":"none";
   $("#b-jsonwrap").style.display=(kind==="workdir"||kind==="project")?"block":"none";
   $("#b-mediaopts").style.display=kind==="media"?"flex":"none";
   if(kind==="media"){const pre=target==="f-media"?"f":"n";$("#b-rec").checked=$("#"+pre+"-rec").checked;$("#b-noraw").checked=$("#"+pre+"-noraw").checked;}
   $("#b-choose").style.display=kind==="project"?"none":"";
-  $("#b-choose").textContent=kind==="output"?"Usa questo file":(kind==="workdir"&&!target?"Usa questa cartella per i progetti":"Scegli questa cartella");
+  $("#b-choose").textContent=kind==="output"?T("Usa questo file"):(kind==="workdir"&&!target?T("Usa questa cartella per i progetti"):T("Scegli questa cartella"));
   let start=cur;if(kind==="output"&&cur){const parts=cur.split(/[\\/]/);$("#b-fname").value=parts.pop()||"vacanze.mp4";start=parts.join("/")||"/";}
   if(kind==="output"&&!cur)$("#b-fname").value=(S.name?S.name.replace(/\.json$/i,""):"vacanze")+".mp4";
   $("#b-mkrow").style.display="none";
@@ -2040,19 +2108,19 @@ async function browse(kind,target){
 }
 async function browseTo(p){
   try{const j=await api("/api/browse?kind="+B.kind+"&path="+encodeURIComponent(p||""));B.path=j.path;B.sep=j.sep||"/";$("#b-path").value=j.path;
-    $("#b-short").innerHTML=j.shortcuts.map(s=>`<button data-p="${esc(s.path)}">${esc(s.label)}</button>`).join("");
+    $("#b-short").innerHTML=j.shortcuts.map(s=>`<button data-p="${esc(s.path)}">${esc(TD(s.label))}</button>`).join("");
     document.querySelectorAll("#b-short button").forEach(b=>b.onclick=()=>browseTo(b.dataset.p));
     const c=j.counts||{};B.counts=c;
     $("#b-counts").textContent=B.kind==="media"
-      ?`Qui: ${c.media_here||0} foto/video${c.raw_here?` + ${c.raw_here} RAW`:""} • nelle ${c.subdirs||0} sottocartelle: ${c.media_sub||0} foto/video${c.raw_sub?` + ${c.raw_sub} RAW`:""}${c.truncated?" (conteggio parziale)":""}`
-      :`In questa cartella: ${c.media||0} media • ${c.mp3||0} mp3 • ${c.mp4||0} mp4${c.truncated?" (conteggio parziale)":""}`;
+      ?T`Qui: ${c.media_here||0} foto/video`+(c.raw_here?` + ${c.raw_here} RAW`:"")+T` • nelle ${c.subdirs||0} sottocartelle: ${c.media_sub||0} foto/video`+(c.raw_sub?` + ${c.raw_sub} RAW`:"")+(c.truncated?T(" (conteggio parziale)"):"")
+      :T`In questa cartella: ${c.media||0} media • ${c.mp3||0} mp3 • ${c.mp4||0} mp4`+(c.truncated?T(" (conteggio parziale)"):"");
     browseWill();
-    $("#b-list").innerHTML=(j.dirs.length?j.dirs.map(d=>`<div data-p="${esc(d.path)}">📁 ${esc(d.name)}</div>`).join(""):`<div class="mute">Nessuna sottocartella</div>`)+(j.files||[]).filter(f=>!f.project).map(f=>`<div class="mute">🎵 ${esc(f.name)}</div>`).join("");
+    $("#b-list").innerHTML=(j.dirs.length?j.dirs.map(d=>`<div data-p="${esc(d.path)}">📁 ${esc(d.name)}</div>`).join(""):`<div class="mute">${T("Nessuna sottocartella")}</div>`)+(j.files||[]).filter(f=>!f.project).map(f=>`<div class="mute">🎵 ${esc(f.name)}</div>`).join("");
     const pj=(j.files||[]).filter(f=>f.project);
-    $("#b-json").innerHTML=pj.map(f=>`<div data-f="${esc(f.path)}">🗂 ${esc(f.name)}</div>`).join("")||`<div class="mute">Nessun progetto qui</div>`;
+    $("#b-json").innerHTML=pj.map(f=>`<div data-f="${esc(f.path)}">🗂 ${esc(f.name)}</div>`).join("")||`<div class="mute">${T("Nessun progetto qui")}</div>`;
     document.querySelectorAll("#b-json div[data-f]").forEach(d=>d.onclick=()=>openProjectFile(d.dataset.f));
     document.querySelectorAll("#b-list div[data-p]").forEach(d=>d.onclick=()=>browseTo(d.dataset.p));
-    $("#b-mp4").innerHTML=(j.mp4s||[]).map(f=>`<div data-n="${esc(f.name)}" data-p="${esc(f.path)}">🎬 ${esc(f.name)} <span class="mute">(${f.size_mb} MB)</span> <button data-play="${esc(f.path)}">▶</button></div>`).join("")||`<div class="mute">Nessun MP4</div>`;
+    $("#b-mp4").innerHTML=(j.mp4s||[]).map(f=>`<div data-n="${esc(f.name)}" data-p="${esc(f.path)}">🎬 ${esc(f.name)} <span class="mute">(${f.size_mb} MB)</span> <button data-play="${esc(f.path)}">▶</button></div>`).join("")||`<div class="mute">${T("Nessun MP4")}</div>`;
     document.querySelectorAll("#b-mp4 div[data-n]").forEach(d=>d.onclick=ev=>{if(ev.target.dataset.play){ev.stopPropagation();showVideo(ev.target.dataset.play);return;}$("#b-fname").value=d.dataset.n;});
     $("#b-up").onclick=()=>j.parent&&browseTo(j.parent);
   }catch(e){toast(e.message);}
@@ -2061,7 +2129,7 @@ $("#b-go").onclick=()=>browseTo($("#b-path").value);
 $("#b-mkbtn").onclick=()=>{$("#b-mkrow").style.display="flex";$("#b-mkname").value="";$("#b-mkname").focus();};
 $("#b-mkno").onclick=()=>{$("#b-mkrow").style.display="none";};
 async function makeDir(){const name=$("#b-mkname").value.trim();if(!name)return;
-  try{const r=await post("/api/mkdir",{parent:B.path,name});$("#b-mkrow").style.display="none";toast("Cartella creata: "+r.path);await browseTo(r.path);}catch(e){toast(e.message,4000);}}
+  try{const r=await post("/api/mkdir",{parent:B.path,name});$("#b-mkrow").style.display="none";toast(T("Cartella creata: ")+r.path);await browseTo(r.path);}catch(e){toast(e.message,4000);}}
 $("#b-mkok").onclick=makeDir;
 $("#b-mkname").addEventListener("keydown",e=>{if(e.key==="Enter")makeDir();if(e.key==="Escape")$("#b-mkrow").style.display="none";});
 $("#b-path").addEventListener("keydown",e=>{if(e.key==="Enter")browseTo(e.target.value);});
@@ -2072,7 +2140,7 @@ $("#b-choose").onclick=()=>{
   if(B.kind==="media"){const pre=B.target==="f-media"?"f":"n";$("#"+pre+"-rec").checked=$("#b-rec").checked;$("#"+pre+"-noraw").checked=$("#b-noraw").checked;}
   if(B.target==="f-media"){S.data.media_dir=v;S.data.options=S.data.options||{};S.data.options.recursive=$("#b-rec").checked;S.data.options.include_raw=!$("#b-noraw").checked;
     S.dirty=true;(async()=>{await save();await openProject(S.name);  // i file si ritrovano sotto la nuova cartella (percorso relativo)
-      const L=(S.data&&S.data._local)||{};toast(L.missing?"Cartella media cambiata: usa 🔄 Ri-analizza":"Cartella media cambiata: tutti i file ritrovati",4000);})();}
+      const L=(S.data&&S.data._local)||{};toast(L.missing?T("Cartella media cambiata: usa 🔄 Ri-analizza"):T("Cartella media cambiata: tutti i file ritrovati"),4000);})();}
   if(B.target==="n-media")countNewMedia();
   if(B.target==="n-output")checkOutput("n-output","n-outbadge",null);
 };
@@ -2087,22 +2155,22 @@ $("#btn-new").onclick=openNew;
 $("#n-output").addEventListener("input",()=>{clearTimeout(S._no);S._no=setTimeout(()=>checkOutput("n-output","n-outbadge",null),350);});
 $("#n-media").addEventListener("change",()=>{countNewMedia();if(!$("#n-name").value){const n=$("#n-media").value.split(/[\\/]/).filter(Boolean).pop()||"progetto";$("#n-name").value=n.replace(/[^\w\-. ]+/g,"_")+".json";}});
 async function createProject(){
-  let name=$("#n-name").value.trim();if(!name){toast("Indica il nome del file .json");return;}if(!/\.json$/i.test(name))name+=".json";
-  if(!$("#n-media").value.trim()){toast("Scegli la cartella con foto e video");return;}
+  let name=$("#n-name").value.trim();if(!name){toast(T("Indica il nome del file .json"));return;}if(!/\.json$/i.test(name))name+=".json";
+  if(!$("#n-media").value.trim()){toast(T("Scegli la cartella con foto e video"));return;}
   const options={recursive:$("#n-rec").checked,include_raw:!$("#n-noraw").checked};document.querySelectorAll("#n-opts [data-o]").forEach(i=>options[i.dataset.o]=i.type==="checkbox"?i.checked:i.value);
   const body={name,workdir:$("#n-wd").value.trim(),media_dir:$("#n-media").value.trim(),music_dir:$("#n-music").value.trim(),output:$("#n-output").value.trim(),title:$("#n-title").value.trim(),subtitle:$("#n-subtitle").value.trim(),
     min_photo_dur:+$("#n-min").value,max_photo_dur:+$("#n-max").value,max_video_dur:+$("#n-maxv").value,options};
-  try{await post("/api/new-project",body);closeModal("m-new");S.name=name;S.pendingOpen=name;startPolling("Analisi");await loadList(name);}catch(e){toast(e.message,4000);}
+  try{await post("/api/new-project",body);closeModal("m-new");S.name=name;S.pendingOpen=name;startPolling(T("Analisi"));await loadList(name);}catch(e){toast(e.message,4000);}
 }
 
 // ---------- runner ----------
-$("#btn-reanalyze").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"analyze"});S.pendingOpen=S.name;startPolling("Ri-analisi");}catch(e){toast(e.message);}};
-$("#btn-preview").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"preview"});startPolling("Anteprima 720p");}catch(e){toast(e.message);}};
-$("#btn-preview360").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"preview360"});startPolling("Anteprima 360p");}catch(e){toast(e.message);}};
+$("#btn-reanalyze").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"analyze"});S.pendingOpen=S.name;startPolling(T("Ri-analisi"));}catch(e){toast(e.message);}};
+$("#btn-preview").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"preview"});startPolling(T("Anteprima 720p"));}catch(e){toast(e.message);}};
+$("#btn-preview360").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"preview360"});startPolling(T("Anteprima 360p"));}catch(e){toast(e.message);}};
 $("#btn-render").onclick=async()=>{
   if(!S.name)return;await save();const j=await checkOutput();
   const go=async out=>{closeModal("m-over");try{const r=await post("/api/run",{name:S.name,mode:"render",output:out});startPolling("Render 1080p");if(out!==S.data.output){$("#f-output").value=r.output;S.data.output=r.output;markDirty();}}catch(e){toast(e.message);}};
-  if(j&&j.exists){$("#o-text").innerHTML=`<code>${esc(j.path)}</code> (${j.size_mb} MB) esiste già. Vuoi sovrascriverlo o salvare come <code>${esc(j.v2_path.split(/[\\/]/).pop())}</code>?`;
+  if(j&&j.exists){$("#o-text").innerHTML=T`<code>${esc(j.path)}</code> (${j.size_mb} MB) esiste già. Vuoi sovrascriverlo o salvare come <code>${esc(j.v2_path.split(/[\\/]/).pop())}</code>?`;
     $("#o-over").onclick=()=>go(j.path);$("#o-v2").onclick=()=>go(j.v2_path);openModal("m-over");}
   else go(S.data.output||$("#f-output").value.trim());
 };
@@ -2114,13 +2182,13 @@ function startPolling(title){
 async function pollJob(){
   let j;try{j=await api("/api/job?since="+S.job.since);}catch(e){return;}
   S.job.since=j.next;const log=$("#joblog");if(j.lines.length){log.textContent+=j.lines.join("\n")+"\n";log.scrollTop=log.scrollHeight;}
-  $("#jobbar").style.width=j.progress+"%";$("#jobpct").textContent=j.progress.toFixed(0)+"%";$("#jobstage").textContent=j.stage||"";$("#jobeta").textContent=j.eta?"ETA "+j.eta:"";
+  $("#jobbar").style.width=j.progress+"%";$("#jobpct").textContent=j.progress.toFixed(0)+"%";$("#jobstage").textContent=TD(j.stage);$("#jobeta").textContent=j.eta?"ETA "+j.eta:"";
   if(j.status!=="running"){
     clearInterval(S.job.poll);$("#btn-cancel").style.display="none";["btn-reanalyze","btn-preview360","btn-preview","btn-render"].forEach(id=>$("#"+id).disabled=false);
     if(j.status==="done"){$("#jobtitle").textContent+=" ✓";if(j.output&&j.output_exists){showVideo(j.output);checkOutput();}
-      if(j.mode==="analyze"){const n=S.pendingOpen||S.name;S.dirty=false;await loadList(n);toast("Analisi completata");}}
-    else if(j.status==="error"){$("#jobtitle").textContent+=" ✕ errore";log.style.display="block";}
-    else if(j.status==="cancelled"){$("#jobtitle").textContent+=" ■ annullato";}
+      if(j.mode==="analyze"){const n=S.pendingOpen||S.name;S.dirty=false;await loadList(n);toast(T("Analisi completata"));}}
+    else if(j.status==="error"){$("#jobtitle").textContent+=T(" ✕ errore");log.style.display="block";}
+    else if(j.status==="cancelled"){$("#jobtitle").textContent+=T(" ■ annullato");}
   }
 }
 function showVideo(path){
@@ -2134,7 +2202,7 @@ window.addEventListener("beforeunload",e=>{if(S.dirty){save();}});
 
 // ---------- avvio ----------
 buildSliders();
-(async()=>{try{await openProjects();const j=await api("/api/job");if(j.status==="running"){startPolling(j.mode);}}catch(e){toast("Errore: "+e.message,5000);}})();
+(async()=>{try{await openProjects();const j=await api("/api/job");if(j.status==="running"){startPolling(j.mode);}}catch(e){toast(T("Errore: ")+e.message,5000);}})();
 </script>
 </body>
 </html>
