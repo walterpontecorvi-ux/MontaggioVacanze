@@ -212,7 +212,8 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
 - Tappe = città con almeno `--map-min-items` media (3); mappa animata tra tappe consecutive distanti almeno
   `--map-min-km` (30 km), con sagome dei Paesi Natural Earth se disponibili, linea animata, segnaposto, nomi e km
   (`--no-map` per disattivare). Le mappe sono elementi `kind="map"` del manifest.
-- Overlay su ogni media: luogo (con icona pin) + data in italiano.
+- Overlay su ogni media: luogo (con icona pin) + data in italiano. (v5.9.2) Luogo e data/ora hanno lo **stesso font**
+  (regolare, non grassetto), corpo, colore e linea di base; il luogo si rimpicciolisce solo se non ci sta in larghezza.
 - Slide finale con km percorsi, numero di tappe, foto e video.
 - Capitoli MP4 (FFMETADATA1) a ogni cambio di città + file `*_capitoli.txt` (`--no-chapters`).
 

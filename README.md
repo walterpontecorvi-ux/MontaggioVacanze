@@ -86,7 +86,7 @@ Servizio sempre attivo (Linux con systemd): `./install_systemd_service.sh` (serv
 7. **Video**: decodifica diretta via pipe ffmpeg (niente stretch da SAR o rotazioni sbagliate), verticali sempre
    verticali con `--vertical-crop`, highlights automatici oltre `--max-video-dur` (default 10 s), audio originale con ducking.
 8. **Montaggio**: slide iniziale con sottotitolo dal periodo ("luglio - agosto 2026"), mappe animate tra tappe reali
-   (`--map-min-items`, `--map-min-km`, `--no-map`), overlay luogo + data, slide finale con km/tappe/foto/video,
+   (`--map-min-items`, `--map-min-km`, `--no-map`), overlay luogo + data (stesso font), slide finale con km/tappe/foto/video,
    capitoli MP4 + `*_capitoli.txt` (`--no-chapters`).
 9. **Musica**: silenzi iniziali/finali rimossi (`--no-trim-silence`), normalizzazione, crossfade 1.5 s, foto adattate a
    3–5 s per far coincidere video e musica (selezione stratificata per giorno/luogo se le foto sono troppe), beat-sync sui
