@@ -323,7 +323,7 @@ def test_parse_nominatim_reverse_italian_fields():
                         "country_code": "it"}}
     r = mv.parse_nominatim_reverse(roma, 41.8902, 12.4922)
     assert r == {"poi": "Colosseo", "district": "Rione Monti", "subdivision": "Municipio Roma I", "city": "Roma",
-                 "country": "Italia", "cc": "IT"}
+                 "country": "Italia", "cc": "IT", "poi_wd": ""}
     # suburb usato per il municipio -> spostato in subdivision; POI lontano dal punto -> ignorato
     milano = {"category": "leisure", "type": "park", "name": "Parco Sempione", "boundingbox": ["45.470", "45.475", "9.170", "9.180"],
               "address": {"suburb": "Municipio 1", "neighbourhood": "Brera", "city": "Milano", "country_code": "it"}}
@@ -1083,3 +1083,55 @@ def test_place_names_in_latin_script(tmp_path):
     assert r["city_name"] == "Addis Abeba" and r["location_name"] == "Addis Abeba, Etiopia", r
     r = geo.lookup(9.01, 38.76)
     assert r["location_name"] == "Bole, Addis Abeba, Etiopia", r
+
+
+def test_italian_names_from_osm_and_wikidata(tmp_path, monkeypatch):
+    import sqlite3
+    import urllib.parse as up
+    assert mv._same_name("Kraków", "Krakow") and mv._fold_name("Saint-Denis") == "saint denis"
+    db = sqlite3.connect(str(tmp_path / "geonames_it.sqlite"))
+    db.execute("CREATE TABLE places (id INTEGER PRIMARY KEY, name TEXT, name_it TEXT, lat REAL, lon REAL, fcode TEXT, cc TEXT, admin1 TEXT, pop INTEGER)")
+    db.execute("INSERT INTO places VALUES (1, 'Gondar', NULL, 12.6, 37.4667, 'PPLA2', 'ET', '46', 153914)")
+    db.commit()
+    db.close()
+    calls = []
+
+    def fake_get(url, timeout=30.0, headers=None):
+        calls.append(url)
+        q = dict(up.parse_qsl(up.urlparse(url).query))
+        if "wikidata" in url:
+            labels = {"Q1": {"value": "Castello di Fasilide"}, "Q2": {"value": "Gondar"}}
+            return json.dumps({"entities": {q["ids"]: {"labels": {"it": labels[q["ids"]]}}}}).encode()
+        if q["zoom"] == "18":
+            return json.dumps({"category": "historic", "type": "castle", "name": "Fasil Ghebbi",
+                               "namedetails": {"name": "ፋሲል ግቢ", "name:en": "Fasil Ghebbi"}, "extratags": {"wikidata": "Q1"},
+                               "boundingbox": ["12.60", "12.61", "37.46", "37.47"],
+                               "address": {"city": "Gonder", "country": "Ethiopia", "country_code": "et"}}).encode()
+        return json.dumps({"name": "Gonder", "namedetails": {"name": "ጎንደር", "name:en": "Gonder"},
+                           "extratags": {"wikidata": "Q2"}}).encode()
+
+    monkeypatch.setattr(mv, "http_get", fake_get)
+    geo = mv.LocalItalianGeoDB(cache_dir=tmp_path, offline=False, auto_download=False)
+    geo._last_osm = -10.0
+    monkeypatch.setattr(mv.time, "sleep", lambda s: None)
+    r = geo.lookup(12.605, 37.465, accuracy_m=10)
+    assert r["city_name"] == "Gondar" and r["location_name"] == "Castello di Fasilide • Gondar, Etiopia", r
+    n = len(calls)
+    # seconda volta: tutto dalla cache permanente, nessuna richiesta
+    geo2 = mv.LocalItalianGeoDB(cache_dir=tmp_path, offline=False, auto_download=False)
+    assert geo2.lookup(12.605, 37.465, accuracy_m=10)["location_name"] == r["location_name"] and len(calls) == n
+
+
+def test_overlay_place_uses_same_font_as_date(monkeypatch):
+    drawn = []
+    real = mv.ImageDraw.ImageDraw.text
+
+    def spy(self, xy, text, *a, **k):
+        drawn.append((text, k["font"].getname(), k["font"].size, k["fill"], xy[1]))
+        return real(self, xy, text, *a, **k)
+
+    monkeypatch.setattr(mv.ImageDraw.ImageDraw, "text", spy)
+    place, when = "Trastevere, Roma, Italia", "23/12/2026  09:30"
+    mv.OverlayCache(1920, 1080).get(place, when)
+    style = {t: [d[1:] for d in drawn if d[0] == t] for t in (place, when)}
+    assert len(style[place]) == 2 and style[place] == style[when]
