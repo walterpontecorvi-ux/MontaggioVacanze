@@ -9,6 +9,7 @@ Compatibile con **OpenCV 4.x e 5.x**.
 |---|---|
 | `montaggio_vacanze.py` | Motore CLI: scansione, metadati, geolocalizzazione, analisi AI, deduplicazione, rendering MP4 |
 | `manifest_editor_web.py` | Web app locale (solo standard library) per progetti, selezione media ed editor foto stile Shotwell |
+| `lingue/en.json` | Traduzione inglese dell'interfaccia web (l'italiano è nel codice); un file per ogni lingua in più |
 | `setup_venv.sh` | Crea/aggiorna `.venv` e verifica tutte le dipendenze |
 | `install_systemd_service.sh` | Facoltativo: installa la web app come servizio `systemd` sempre attivo |
 | `tests/test_smoke.py` | Test automatici (pytest) di tutte le funzioni critiche |
@@ -160,6 +161,17 @@ Tutte le opzioni: `python montaggio_vacanze.py --help`.
   (`map_manual` nel manifest) restano al loro posto dopo **🔄 Ri-analizza**, sostituiscono una mappa automatica nello
   stesso punto e vengono rese anche con le mappe automatiche disattivate. Tutto offline (confini Natural Earth).
 - Analisi, anteprima 720p e render 1080p con barra di avanzamento, log, Annulla e player con download.
+
+### Lingua dell'interfaccia
+
+La web app segue la **lingua impostata nel browser** (header `Accept-Language`): italiano o inglese; con qualunque altra
+lingua si apre in inglese. Per forzarne una basta aggiungere `?lang=it` o `?lang=en` all'indirizzo. Sono tradotti anche
+note, motivi di esclusione ed errori; i progetti salvati restano identici in tutte le lingue. Restano in italiano il log
+dell'elaborazione e i testi dentro il video.
+
+Per aggiungere una lingua: copiare `lingue/en.json` in `lingue/<codice>.json` (es. `fr.json`) e tradurre i valori, senza
+toccare chiavi e segnaposto `{0}`. Chi aggiunge un testo all'interfaccia lo scrive in italiano con `T("…")` (o
+`` T`… ${valore}` ``) e lo mette nei cataloghi: `tests/test_user_language.py` segnala quelli mancanti.
 
 ## Cache e file scaricati
 
