@@ -185,6 +185,10 @@ def test_houghlinesp_reshape_compat(monkeypatch, shape):
         flat = np.asarray(lines).reshape(-1, 4)
         return flat.reshape(-1, 1, 4) if shape == "cv4" else flat
 
+    def no_lsd(*a, **k):
+        raise cv2.error("LSD non disponibile")
+
+    monkeypatch.setattr(cv2, "createLineSegmentDetector", no_lsd)
     monkeypatch.setattr(cv2, "HoughLinesP", fake)
     assert abs(mv.estimate_horizon_tilt_deg(_horizon(3.0)) - 3.0) < 0.6
 
