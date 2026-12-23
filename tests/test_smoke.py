@@ -1079,3 +1079,18 @@ def test_place_names_in_latin_script(tmp_path):
     assert r["city_name"] == "Addis Abeba" and r["location_name"] == "Addis Abeba, Etiopia", r
     r = geo.lookup(9.01, 38.76)
     assert r["location_name"] == "Bole, Addis Abeba, Etiopia", r
+
+
+def test_overlay_place_uses_same_font_as_date(monkeypatch):
+    drawn = []
+    real = mv.ImageDraw.ImageDraw.text
+
+    def spy(self, xy, text, *a, **k):
+        drawn.append((text, k["font"].getname(), k["font"].size, k["fill"], xy[1]))
+        return real(self, xy, text, *a, **k)
+
+    monkeypatch.setattr(mv.ImageDraw.ImageDraw, "text", spy)
+    place, when = "Trastevere, Roma, Italia", "23/12/2026  09:30"
+    mv.OverlayCache(1920, 1080).get(place, when)
+    style = {t: [d[1:] for d in drawn if d[0] == t] for t in (place, when)}
+    assert len(style[place]) == 2 and style[place] == style[when]
