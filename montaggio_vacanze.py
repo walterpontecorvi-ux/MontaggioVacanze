@@ -86,7 +86,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.11.0"
+APP_VERSION = "5.12.0"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -3707,7 +3707,7 @@ def stratified_select(photos: Sequence[TimelineEntry], n_keep: int) -> List[Time
 # =============================================================================
 MANIFEST_OPTION_KEYS = ("recursive", "include_raw", "min_photo_dur", "max_photo_dur", "max_video_dur", "highlights", "keep_duplicates", "straighten",
                         "fix_anomalies", "offline", "name_match", "infer_location_min", "infer_location_other_min", "map", "map_min_items", "map_min_km", "vertical_bg", "vertical_crop", "place_detail",
-                        "trim_silence", "beat_sync", "chapters", "fps", "resolution", "preset", "cpu", "video_audio",
+                        "trim_silence", "beat_sync", "chapters", "fps", "resolution", "output_format", "preset", "cpu", "video_audio",
                         "duck_level")
 
 
@@ -3722,7 +3722,8 @@ def options_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "map_min_items": args.map_min_items, "map_min_km": args.map_min_km, "vertical_bg": args.vertical_bg,
         "place_detail": getattr(args, "place_detail", "localita"),
         "vertical_crop": args.vertical_crop, "trim_silence": not args.no_trim_silence, "beat_sync": not args.no_beat_sync,
-        "chapters": not args.no_chapters, "fps": args.fps, "resolution": args.resolution, "preset": args.preset,
+        "chapters": not args.no_chapters, "fps": args.fps, "resolution": args.resolution,
+        "output_format": getattr(args, "output_format", ""), "preset": args.preset,
         "cpu": args.cpu, "video_audio": not args.no_video_audio, "duck_level": args.duck_level,
     }
 
@@ -3732,6 +3733,7 @@ def apply_options_to_args(args: argparse.Namespace, opts: Mapping[str, Any], par
     inv = {"highlights": "no_highlights", "straighten": "no_straighten", "fix_anomalies": "no_fix_anomalies", "map": "no_map",
            "trim_silence": "no_trim_silence", "beat_sync": "no_beat_sync", "chapters": "no_chapters", "video_audio": "no_video_audio",
            "recursive": "no_recursive"}
+    cli_resolution = args.resolution != parser.get_default("resolution")
     for k, v in (opts or {}).items():
         if k in inv:
             dest, val = inv[k], not bool(v)
@@ -3739,6 +3741,8 @@ def apply_options_to_args(args: argparse.Namespace, opts: Mapping[str, Any], par
             dest, val = k, v
         if not hasattr(args, dest):
             continue
+        if dest == "output_format" and (val not in OUTPUT_FORMATS or cli_resolution):
+            continue  # valore sconosciuto, oppure --resolution scelto da CLI: vince sul formato salvato
         if getattr(args, dest) == parser.get_default(dest):
             setattr(args, dest, val)
 
@@ -4077,6 +4081,16 @@ def draw_pin_icon(size: int, color=(255, 92, 92, 255)) -> Image.Image:
     return im.resize((size, size), Image.LANCZOS)
 
 
+def px_scale(H: int) -> float:
+    """Fattore per le misure fisse in pixel (pensate per 1080p) nei formati piu' grandi."""
+    return max(1.0, H / 1080.0)
+
+
+def cache_slots(n: int, W: int, H: int) -> int:
+    """Elementi in cache a parita' di memoria: n fino a 1080p, in proporzione meno a 2K e 4K."""
+    return max(4, min(n, n * 1920 * 1080 // max(1, W * H)))
+
+
 class OverlayCache:
     """Fascia inferiore (RGBA) con pin + location_name a sinistra e data/ora a destra."""
 
@@ -4100,12 +4114,13 @@ class OverlayCache:
         base_y = h - int(h * 0.22)
         # stesso font, corpo, colore e linea di base per localita' e data/ora
         size, color, shadow = int(fs * 0.92), (245, 245, 245, 255), (0, 0, 0, 160)
+        sh = round(2 * px_scale(self.H))
         font = get_font(size)
         line_y = base_y - text_size(d, "00/00/0000  00:00", font)[1] + font.getmetrics()[0]
         dw = text_size(d, when, font)[0] if when else 0
 
         def put(x: int, text: str, f) -> None:
-            d.text((x + 2, line_y + 2), text, font=f, fill=shadow, anchor="ls")
+            d.text((x + sh, line_y + sh), text, font=f, fill=shadow, anchor="ls")
             d.text((x, line_y), text, font=f, fill=color, anchor="ls")
 
         if when:
@@ -4124,7 +4139,7 @@ class OverlayCache:
         rgb = (arr[:, :, :3] * a_txt[..., None]) / np.maximum(a[..., None], 1e-4)
         res = (rgb.astype(np.float32), a[..., None].astype(np.float32))
         self.cache[key] = res
-        if len(self.cache) > 64:
+        if len(self.cache) > cache_slots(64, self.W, self.H):
             self.cache.popitem(last=False)
         return res
 
@@ -4197,9 +4212,12 @@ class SlideSegment(Segment):
         q = int(round(k * 50))
         if q not in self.cache:
             self.cache[q] = (self.rgb * self.a * (q / 50.0)).astype(np.uint8)
-            if len(self.cache) > 60:
+            if len(self.cache) > cache_slots(60, self.W, self.H):
                 self.cache.pop(next(iter(self.cache)))
         return self.cache[q]
+
+    def release(self) -> None:
+        self.cache.clear()
 
 
 def make_background(img: np.ndarray, W: int, H: int, mode: str) -> np.ndarray:
@@ -4210,7 +4228,7 @@ def make_background(img: np.ndarray, W: int, H: int, mode: str) -> np.ndarray:
         s = max(W / w, H / h)
         small_w, small_h = max(2, int(w * s / 8)), max(2, int(h * s / 8))
         sm = cv2.resize(img, (small_w, small_h), interpolation=cv2.INTER_AREA)
-        sm = cv2.GaussianBlur(sm, (0, 0), 4)
+        sm = cv2.GaussianBlur(sm, (0, 0), 4 * px_scale(H))
         big = cv2.resize(sm, (int(w * s) + 2, int(h * s) + 2), interpolation=cv2.INTER_LINEAR)
         y0, x0 = (big.shape[0] - H) // 2, (big.shape[1] - W) // 2
         return (big[y0:y0 + H, x0:x0 + W].astype(np.float32) * 0.45).astype(np.uint8)
@@ -4475,6 +4493,8 @@ class MapSegment(Segment):
         lon_min, lon_max = (cxm - span_x / 2) / kx, (cxm + span_x / 2) / kx
         lat_min, lat_max = cym - span_y / 2, cym + span_y / 2
         ss = 2
+        k = px_scale(H)
+        lw1 = round(k)
         im = Image.new("RGB", (W * ss, H * ss), (24, 42, 64))
         d = ImageDraw.Draw(im)
         for bbox, polys, _nm in load_country_polygons(self.offline):
@@ -4483,17 +4503,17 @@ class MapSegment(Segment):
             for rings in polys:
                 pts = [(self.proj(la, lo)[0] * ss, self.proj(la, lo)[1] * ss) for lo, la in rings[0]]
                 if len(pts) >= 3:
-                    d.polygon(pts, fill=(58, 70, 58), outline=(120, 132, 110))
+                    d.polygon(pts, fill=(58, 70, 58), outline=(120, 132, 110), width=lw1)
         # reticolo
         step = 1 if span_y < 8 else (5 if span_y < 40 else 10)
         for g in range(int(math.floor(lat_min)), int(math.ceil(lat_max)) + 1):
             if g % step == 0:
                 y = self.proj(g, 0)[1] * ss
-                d.line([(0, y), (W * ss, y)], fill=(40, 60, 84), width=1)
+                d.line([(0, y), (W * ss, y)], fill=(40, 60, 84), width=lw1)
         for g in range(int(math.floor(lon_min)), int(math.ceil(lon_max)) + 1):
             if g % step == 0:
                 x = self.proj(0, g)[0] * ss
-                d.line([(x, 0), (x, H * ss)], fill=(40, 60, 84), width=1)
+                d.line([(x, 0), (x, H * ss)], fill=(40, 60, 84), width=lw1)
         im = im.resize((W, H), Image.LANCZOS).convert("RGBA")
         d = ImageDraw.Draw(im)
         small = get_font(max(12, H // 46))
@@ -4503,17 +4523,17 @@ class MapSegment(Segment):
                 if haversine_km(c["lat"], c["lon"], lat_a, lon_a) < span_y * 8 or haversine_km(c["lat"], c["lon"], lat_b, lon_b) < span_y * 8:
                     continue
                 x, y = self.proj(c["lat"], c["lon"])
-                d.ellipse([x - 3, y - 3, x + 3, y + 3], fill=(200, 200, 190, 255))
-                d.text((x + 6, y - small.size // 2 - 2), c["name"], font=small, fill=(205, 205, 195, 255))
+                d.ellipse([x - 3 * k, y - 3 * k, x + 3 * k, y + 3 * k], fill=(200, 200, 190, 255))
+                d.text((x + 6 * k, y - small.size // 2 - 2 * k), c["name"], font=small, fill=(205, 205, 195, 255))
         big = get_font(max(16, H // 26), True)
         self.pa = self.proj(lat_a, lon_a)
         self.pb = self.proj(lat_b, lon_b)
         for p, name in (((self.pa, a.get("name", "")),) if self.single else ((self.pa, a.get("name", "")), (self.pb, b.get("name", "")))):
-            d.ellipse([p[0] - 7, p[1] - 7, p[0] + 7, p[1] + 7], fill=(255, 255, 255, 255))
+            d.ellipse([p[0] - 7 * k, p[1] - 7 * k, p[0] + 7 * k, p[1] + 7 * k], fill=(255, 255, 255, 255))
             tw, th = text_size(d, name, big)
-            tx = min(max(8, p[0] - tw / 2), W - tw - 8)
-            ty = p[1] - th - 22 if p[1] > H * 0.2 else p[1] + 16
-            d.text((tx + 2, ty + 2), name, font=big, fill=(0, 0, 0, 200))
+            tx = min(max(8 * k, p[0] - tw / 2), W - tw - 8 * k)
+            ty = p[1] - th - 22 * k if p[1] > H * 0.2 else p[1] + 16 * k
+            d.text((tx + 2 * k, ty + 2 * k), name, font=big, fill=(0, 0, 0, 200))
             d.text((tx, ty), name, font=big, fill=(255, 255, 255, 255))
         if self.single:
             title = (e.location_name or a.get("name", "")).strip()
@@ -4542,23 +4562,24 @@ class MapSegment(Segment):
         assert self.base is not None
         out = self.base.copy()
         lw = max(3, self.H // 200)
+        edge = round(2 * px_scale(self.H))
         if self.single:
             # segnaposto che "pulsa" sul luogo
             cx, cy = int(self.pa[0] * 16), int(self.pa[1] * 16)
             k = 0.5 + 0.5 * math.sin(t * 4.0)
             cv2.circle(out, (cx, cy), int((lw * 6 + lw * 4 * k) * 16), (255, 200, 60), max(2, lw // 2), cv2.LINE_AA, shift=4)
             cv2.circle(out, (cx, cy), (lw * 3) * 16, (255, 90, 90), -1, cv2.LINE_AA, shift=4)
-            cv2.circle(out, (cx, cy), (lw * 3) * 16, (255, 255, 255), 2, cv2.LINE_AA, shift=4)
+            cv2.circle(out, (cx, cy), (lw * 3) * 16, (255, 255, 255), edge, cv2.LINE_AA, shift=4)
             return out
         p = ease_sin((t - 0.3) / max(0.1, self.duration * 0.72))
         n = max(2, int(p * (len(self.curve) - 1)) + 1)
         pts = np.round(self.curve[:n] * 16).astype(np.int32)
         lw = max(3, self.H // 200)
-        cv2.polylines(out, [pts.reshape(-1, 1, 2)], False, (0, 0, 0), lw + 3, cv2.LINE_AA, shift=4)
+        cv2.polylines(out, [pts.reshape(-1, 1, 2)], False, (0, 0, 0), lw + round(3 * px_scale(self.H)), cv2.LINE_AA, shift=4)
         cv2.polylines(out, [pts.reshape(-1, 1, 2)], False, (255, 200, 60), lw, cv2.LINE_AA, shift=4)
         hx, hy = self.curve[n - 1]
         cv2.circle(out, (int(hx * 16), int(hy * 16)), (lw * 3) * 16, (255, 90, 90), -1, cv2.LINE_AA, shift=4)
-        cv2.circle(out, (int(hx * 16), int(hy * 16)), (lw * 3) * 16, (255, 255, 255), 2, cv2.LINE_AA, shift=4)
+        cv2.circle(out, (int(hx * 16), int(hy * 16)), (lw * 3) * 16, (255, 255, 255), edge, cv2.LINE_AA, shift=4)
         return out
 
     def release(self) -> None:
@@ -4682,6 +4703,30 @@ def write_chapters_txt(path: Path, chapters: Sequence[Tuple[float, str]]) -> Non
 # =============================================================================
 #  Encoder (GPU reale con fallback libx264) e scrittura MP4
 # =============================================================================
+@dataclass(frozen=True)
+class OutputFormat:
+    width: int
+    height: int
+    youtube: bool = False
+
+
+# "2k" = 1440p (QHD). "youtube" segue https://support.google.com/youtube/answer/1722171 ed esce in 4K anche con
+# sorgenti Full HD, perche' YouTube assegna ai caricamenti 4K un bitrate molto piu' alto.
+OUTPUT_FORMATS: Dict[str, OutputFormat] = {
+    "1080p": OutputFormat(1920, 1080), "2k": OutputFormat(2560, 1440), "4k": OutputFormat(3840, 2160),
+    "youtube": OutputFormat(3840, 2160, youtube=True),
+}
+
+
+def output_size(args: argparse.Namespace) -> Tuple[int, int, bool]:
+    """(larghezza, altezza, profilo YouTube) del render finale: il formato, se scelto, vince su --resolution."""
+    of = OUTPUT_FORMATS.get(getattr(args, "output_format", "") or "")
+    if of is not None:
+        return of.width, of.height, of.youtube
+    m = re.match(r"(\d+)x(\d+)", str(args.resolution))
+    return (int(m.group(1)), int(m.group(2)), False) if m else (1920, 1080, False)
+
+
 _ENCODER_CACHE: Dict[bool, str] = {}
 
 
@@ -4715,23 +4760,37 @@ def detect_encoder(force_cpu: bool = False) -> str:
     return chosen
 
 
-def encoder_params(codec: str, preset: str, H: int, preview: bool) -> List[str]:
+def encoder_params(codec: str, preset: str, H: int, preview: bool, youtube: bool = False) -> List[str]:
     if codec == "libx264":
-        return ["-preset", preset, "-crf", "26" if preview else "20", "-profile:v", "high"]
-    br = "12M" if H >= 1000 else "5M"
+        crf = "26" if preview else ("17" if youtube else "20")
+        return ["-preset", preset, "-crf", crf, "-profile:v", "high"]
+    br = "60M" if youtube else ("45M" if H >= 2000 else "22M" if H >= 1400 else "12M" if H >= 1000 else "5M")
     if codec == "h264_nvenc":
-        return ["-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0", "-maxrate", br]
+        return ["-preset", "p7" if youtube else "p5", "-rc", "vbr", "-cq", "18" if youtube else "21", "-b:v", "0",
+                "-maxrate", br, "-profile:v", "high"]
     if codec == "h264_videotoolbox":
         return ["-b:v", br, "-allow_sw", "1"]
     if codec == "h264_qsv":
-        return ["-global_quality", "22", "-preset", "medium"]
+        return ["-global_quality", "18" if youtube else "22", "-preset", "slow" if youtube else "medium"]
     if codec == "h264_amf":
-        return ["-quality", "balanced", "-rc", "cqp", "-qp_i", "21", "-qp_p", "23"]
+        q = ("quality", "18", "20") if youtube else ("balanced", "21", "23")
+        return ["-quality", q[0], "-rc", "cqp", "-qp_i", q[1], "-qp_p", q[2]]
     return []
 
 
+def youtube_params(codec: str, fps: float) -> List[str]:
+    """Struttura del file consigliata da YouTube: GOP chiuso di mezzo secondo, 2 B-frame, audio 48 kHz, niente edit list."""
+    p = ["-g", str(max(1, int(round(fps / 2)))), "-ar", "48000", "-use_editlist", "0"]
+    if codec != "h264_amf":  # molte GPU AMD non hanno i B-frame H.264
+        p += ["-bf", "2"]
+    if codec == "libx264":
+        p += ["-flags", "+cgop"]
+    return p
+
+
 def encode_mp4(clip, out_path: Path, W: int, H: int, fps: float, total: float, audio_wav: Optional[Path],
-               meta_path: Optional[Path], codec: str, preset: str, preview: bool) -> None:
+               meta_path: Optional[Path], codec: str, preset: str, preview: bool,
+               youtube: bool = False) -> None:
     """Invia i frame RGB del VideoClip a ffmpeg (yuv420p, +faststart, capitoli FFMETADATA1)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_path.with_name(out_path.stem + ".rendering" + out_path.suffix)
@@ -4749,11 +4808,17 @@ def encode_mp4(clip, out_path: Path, W: int, H: int, fps: float, total: float, a
         idx += 1
     cmd += ["-map", "0:v:0"]
     if audio_wav is not None:
-        cmd += ["-map", f"{audio_idx}:a:0", "-c:a", "aac", "-b:a", "192k"]
+        cmd += ["-map", f"{audio_idx}:a:0", "-c:a", "aac", "-b:a", "384k" if youtube else "192k"]
     if meta_path is not None:
         cmd += ["-map_metadata", str(meta_idx), "-map_chapters", str(meta_idx)]
-    cmd += ["-c:v", codec] + encoder_params(codec, preset, H, preview)
-    cmd += ["-pix_fmt", "yuv420p", "-movflags", "+faststart", "-t", f"{total:.3f}", str(tmp_out)]
+    cmd += ["-c:v", codec] + encoder_params(codec, preset, H, preview, youtube)
+    if youtube:
+        cmd += youtube_params(codec, fps)
+    # colori BT.709 dichiarati nel file: senza, ffmpeg converte in BT.601 e i lettori (e YouTube) mostrano tinte alterate
+    cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+                   "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+    cmd += ["-movflags", "+faststart+negative_cts_offsets" if youtube else "+faststart", "-t", f"{total:.3f}", str(tmp_out)]
     LOG.info("Encoder: %s  %dx%d @ %g fps  durata %s (%d frame)", codec, W, H, fps, fmt_hms(total), n_frames)
     LOG.debug("cmd: %s", " ".join(cmd))
     err_file = tempfile.TemporaryFile()
@@ -4983,12 +5048,12 @@ def build_segments(entries: Sequence[TimelineEntry], args: argparse.Namespace, W
 def run_render(entries: List[TimelineEntry], args: argparse.Namespace, title: str, subtitle: str,
                geo: Optional[LocalItalianGeoDB], media_dir: Optional[str]) -> Path:
     from moviepy import VideoClip
+    youtube = False
     if args.preview:
         H = int(getattr(args, "preview_res", 720) or 720)
         W, fps = H * 16 // 9, 15.0
     else:
-        m = re.match(r"(\d+)x(\d+)", str(args.resolution))
-        W, H = (int(m.group(1)), int(m.group(2))) if m else (1920, 1080)
+        W, H, youtube = output_size(args)
         fps = float(args.fps)
     W -= W % 2
     H -= H % 2
@@ -5029,13 +5094,13 @@ def run_render(entries: List[TimelineEntry], args: argparse.Namespace, title: st
         codec = "libx264" if args.preview else detect_encoder(args.cpu)
         preset = "ultrafast" if args.preview else args.preset
         try:
-            encode_mp4(clip, out, W, H, fps, total, wav, meta, codec, preset, args.preview)
+            encode_mp4(clip, out, W, H, fps, total, wav, meta, codec, preset, args.preview, youtube)
         except RuntimeError as e:
             if codec == "libx264":
                 raise
             LOG.warning("Encoder GPU %s fallito (%s): ripiego su libx264", codec, str(e)[:200])
             pool.close_all()
-            encode_mp4(clip, out, W, H, fps, total, wav, meta, "libx264", args.preset, args.preview)
+            encode_mp4(clip, out, W, H, fps, total, wav, meta, "libx264", args.preset, args.preview, youtube)
         if not args.no_chapters:
             txt = out.with_name(out.stem + "_capitoli.txt")
             write_chapters_txt(txt, chapters)
@@ -5102,7 +5167,10 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--video-audio-volume", type=float, default=1.0)
     g.add_argument("--duck-level", type=float, default=0.3, help="volume musica durante i video con audio")
     g = p.add_argument_group("Rendering")
-    g.add_argument("--resolution", default="1920x1080")
+    g.add_argument("--format", dest="output_format", choices=list(OUTPUT_FORMATS), default="",
+                   help="formato del video finale: 1080p, 2k (2560x1440), 4k (3840x2160), youtube (4K con le impostazioni "
+                        "consigliate da YouTube per il caricamento); vince su --resolution")
+    g.add_argument("--resolution", default="1920x1080", help="risoluzione libera LxA, usata se manca --format")
     g.add_argument("--fps", type=float, default=30.0)
     g.add_argument("--cpu", action="store_true", help="forza libx264 (niente encoder GPU)")
     g.add_argument("--preset", default="medium", help="preset libx264")

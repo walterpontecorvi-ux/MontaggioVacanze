@@ -1,5 +1,16 @@
 {
  "ui": {
+  "🖥 Formato": "🖥 Format",
+  "Formato video": "Video format",
+  "Formato del video finale (le anteprime restano a 720p e 360p)": "Format of the final video (previews stay at 720p and 360p)",
+  "Full HD 1080p (1920×1080)": "Full HD 1080p (1920×1080)",
+  "2K (2560×1440)": "2K (2560×1440)",
+  "4K (3840×2160)": "4K (3840×2160)",
+  "YouTube, qualità massima (4K)": "YouTube, highest quality (4K)",
+  "Render {0}": "Render {0}",
+  "impostazioni consigliate da YouTube: il file è molto grande e il render è lento": "settings recommended by YouTube: the file is very large and rendering is slow",
+  "render molto più lento e file più grande del 1080p": "much slower render and larger file than 1080p",
+  "render più lento e file più grande del 1080p": "slower render and larger file than 1080p",
   "(automatico dal periodo)": "(automatic, from the dates)",
   "(clic per aprire)": "(click to open)",
   "(vuoto = nessuna correzione). La timeline viene poi riordinata. I file originali non vengono toccati. In alternativa apri una foto di quella fotocamera, scrivi l'ora giusta e premi «Tutta la fotocamera».": "(empty = no correction). The timeline is then re-sorted. Original files are never touched. Alternatively, open a photo from that camera, enter the right time and press “Whole camera”.",
