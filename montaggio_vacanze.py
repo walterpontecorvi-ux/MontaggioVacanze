@@ -86,7 +86,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.12.0"
+APP_VERSION = "5.13.0"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}

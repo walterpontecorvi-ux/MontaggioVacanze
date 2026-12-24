@@ -415,7 +415,8 @@ Interfaccia (tutto in italiano):
   Rimuovi filtro; schede con barra "⛔ FUORI FILTRO" + "+ Forza" e motivo nella nota; filtro rapido "Fuori filtro";
   `inVideo(e) = include && !filterReason(e)` usato per conteggi, stima e "Adatta foto MP3"; `/api/manifests` conta
   gli elementi nel video con lo stesso filtro (`count_in_video`). Test in `tests/test_user_filter.py`.
-- Pulsanti Analisi, Anteprima 720p, Anteprima 360p, Render (con il formato scelto in «🖥 Formato»: 1080p, 2K, 4K, YouTube) con barra di avanzamento, fase, ETA, log scorrevole,
+- Pulsante Analisi; nella barra in alto un solo menu formato (360p e 720p = anteprime, non salvate nel progetto; 1080p, 2K, 4K, YouTube =
+  `output_format`) e alla sua destra un solo pulsante RENDER; barra di avanzamento, fase, ETA, log scorrevole,
   Annulla e player finale con link di download. Al ricaricamento della pagina, se un job è in corso, riprende a seguirlo.
 
 - v5.8: preferenze in comune con la CLI (`mv.settings_path/load_settings/save_settings`); cartella iniziale
