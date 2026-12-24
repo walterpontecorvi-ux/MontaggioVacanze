@@ -86,7 +86,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.10.0"
+APP_VERSION = "5.11.0"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -515,6 +515,16 @@ def default_projects_dir() -> Path:
     return default_data_dir() / "progetti"
 
 
+def load_output_dir() -> Optional[Path]:
+    """Cartella predefinita dei video finali su questo PC: MONTAGGIO_OUTPUT_DIR, poi output_dir in studio.json.
+    None se non impostata: i video vanno accanto al progetto."""
+    raw = os.environ.get("MONTAGGIO_OUTPUT_DIR") or load_settings().get("output_dir")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    p = Path(raw.strip()).expanduser()
+    return p if p.is_absolute() else None
+
+
 def is_inside_code_dir(p: Any, code_dir: Optional[Path] = None) -> bool:
     """True se p e' la cartella del codice dell'app o una sua sottocartella (dove i progetti non vanno salvati)."""
     try:
@@ -620,7 +630,8 @@ def localize_manifest_dict(data: Dict[str, Any], roots: Optional[Mapping[str, st
 
     1. media_dir/music_dir/output da data["portable"] se la radice e' configurata qui;
     2. ogni foto/video che non esiste al suo percorso assoluto -> media_dir/rel_path;
-    3. ogni brano musicale che non esiste -> stesso nome sotto music_dir.
+    3. ogni brano musicale che non esiste -> stesso nome sotto music_dir;
+    4. output in una cartella che qui non esiste -> stesso nome nella cartella video predefinita (se impostata).
     Senza radici e con media allo stesso percorso il manifest resta identico."""
     if not isinstance(data, dict):
         return data
@@ -637,6 +648,11 @@ def localize_manifest_dict(data: Dict[str, Any], roots: Optional[Mapping[str, st
         if newp != data.get(k):
             data[k] = newp
             changed.append(k)
+    out = str(data.get("output") or "")
+    out_dir = load_output_dir() if out else None
+    if out_dir and out_dir.is_dir() and not Path(out).expanduser().parent.is_dir():
+        data["output"] = str(out_dir / re.split(r"[\\/]", out)[-1])
+        changed.append("output")
     media_dir = str(data.get("media_dir") or "")
     n = 0
     if media_dir:

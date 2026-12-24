@@ -25,6 +25,7 @@ def _iso(tmp_path, monkeypatch):
     monkeypatch.setenv("MONTAGGIO_STUDIO_SETTINGS", str(tmp_path / "cfg" / "studio.json"))
     monkeypatch.setenv("MONTAGGIO_DATA_DIR", str(tmp_path / "dati"))
     monkeypatch.delenv("MONTAGGIO_MEDIA_ROOTS", raising=False)
+    monkeypatch.delenv("MONTAGGIO_OUTPUT_DIR", raising=False)
 
 
 def _manifest(media_dir: Path, music_dir: Path, out: Path):
@@ -170,6 +171,57 @@ def test_web_data_dir_mkdir_roots_and_localized_manifest(tmp_path):
         assert "_local" not in saved and saved["portable"]["media_dir"] == {"root": "FOTO", "rel": "2025"}
         html = urllib.request.urlopen(base + "/", timeout=30).read().decode()
         assert "b-mkbtn" in html and "m-roots" in html and "p-legacy" in html
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_output_dir_env_settings_and_rebase(monkeypatch, tmp_path):
+    assert mv.load_output_dir() is None
+    video = tmp_path / "MyVideo"
+    mv.save_settings({"output_dir": str(video)})
+    assert mv.load_output_dir() == video
+    gone = _manifest(tmp_path / "F", tmp_path / "M", Path("/altro/pc/out.mp4"))
+    # cartella video non montata: il manifest non cambia
+    assert mv.localize_manifest_dict(dict(gone))["output"] == "/altro/pc/out.mp4"
+    video.mkdir()
+    assert mv.localize_manifest_dict(dict(gone))["output"] == str(video / "out.mp4")
+    # un output la cui cartella esiste qui resta dov'e'
+    here = _manifest(tmp_path / "F", tmp_path / "M", tmp_path / "mio.mp4")
+    assert mv.localize_manifest_dict(here)["output"] == str(tmp_path / "mio.mp4")
+    monkeypatch.setenv("MONTAGGIO_OUTPUT_DIR", str(tmp_path))
+    assert mv.load_output_dir() == tmp_path
+
+
+def test_web_output_dir_default_and_unmounted(monkeypatch, tmp_path):
+    started = []
+    monkeypatch.setattr(web.JobManager, "start", lambda self, mode, name, cmd, out: started.append((mode, out)))
+    srv = web.make_server("127.0.0.1", 0, tmp_path / "dati" / "progetti")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    video, foto = tmp_path / "MyVideo", tmp_path / "Foto"
+    foto.mkdir()
+    try:
+        assert _post(base, "/api/media-roots", {"roots": [], "output_dir": str(video)})[0] == 400  # non esiste
+        video.mkdir()
+        code, j = _post(base, "/api/media-roots", {"roots": [], "output_dir": str(video)})
+        assert code == 200 and j["output_dir"] == {"path": str(video), "exists": True, "env": False}
+        assert _post(base, "/api/media-roots", {"roots": []})[1]["output_dir"]["path"] == str(video)  # assente = invariata
+        assert _get(base, "/api/manifests")["output_dir"] == str(video)
+        assert _post(base, "/api/new-project", {"name": "mare.json", "media_dir": str(foto)})[0] == 200
+        assert _get(base, "/api/manifest?name=mare.json")["output"] == str(video / "mare.mp4")
+        assert _post(base, "/api/run", {"name": "mare.json", "mode": "render"})[0] == 200
+        assert started[-1] == ("render", str(video / "mare.mp4"))
+        # disco non montato: niente cartella creata al suo posto
+        video.rmdir()
+        n = len(started)
+        for mode in ("render", "preview"):
+            code, j = _post(base, "/api/run", {"name": "mare.json", "mode": mode})
+            assert code == 400 and str(video) in j["error"]
+        assert len(started) == n and not video.exists()
+        assert _post(base, "/api/media-roots", {"roots": [], "output_dir": ""})[1]["output_dir"]["path"] == ""
+        assert _post(base, "/api/new-project", {"name": "monti.json", "media_dir": str(foto)})[0] == 200
+        assert Path(_get(base, "/api/manifest?name=monti.json")["output"]).parent == srv.RequestHandlerClass.workdir
     finally:
         srv.shutdown()
         srv.server_close()
