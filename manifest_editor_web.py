@@ -1148,6 +1148,7 @@ input[type=number]{width:74px}
 header{position:sticky;top:0;z-index:20;background:#16181ecc;backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 header h1{font-size:16px;margin:0 10px 0 0;white-space:nowrap}
 header .sp{flex:1}
+header .render{display:inline-flex;gap:8px;align-items:center}
 main{padding:14px 16px 160px}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px;margin-bottom:12px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
@@ -1266,9 +1267,8 @@ main{padding:14px 16px 160px}
   <button id="btn-save">💾 Salva</button>
   <span id="savestate" class="mute"></span>
   <span class="sp"></span>
-  <button id="btn-preview360" title="Anteprima rapida 640x360">⚡ Anteprima 360p</button>
-  <button id="btn-preview">▶ Anteprima 720p</button>
-  <button id="btn-render" class="ok">🎬 Render 1080p</button>
+  <span class="render"><select id="f-format"><option value="360p">360p (anteprima rapida)</option><option value="720p">720p (anteprima)</option><option value="1080p">1080p (Full HD)</option><option value="2k">2K (2560×1440)</option><option value="4k">4K (3840×2160)</option><option value="youtube">YouTube (4K, qualità massima)</option></select>
+  <button id="btn-render" class="ok">🎬 RENDER</button></span>
 </header>
 <main>
   <div id="empty" class="panel" style="display:none">
@@ -1285,7 +1285,6 @@ main{padding:14px 16px 160px}
         <span id="mp3info" class="badge">–</span><button id="btn-fit">⏱ Adatta foto MP3 (3-5s)</button></div>
       <div class="row"><label class="l">🎬 Output</label><input type="text" id="f-output" class="grow"><button onclick="browse('output','f-output')">Sfoglia…</button>
         <span id="outbadge" class="badge">–</span><button id="btn-openmp4" style="display:none">▶ Apri MP4</button></div>
-      <div class="row"><label class="l">🖥 Formato</label><select id="f-format" title="Formato del video finale (le anteprime restano a 720p e 360p)"><option value="1080p">Full HD 1080p (1920×1080)</option><option value="2k">2K (2560×1440)</option><option value="4k">4K (3840×2160)</option><option value="youtube">YouTube, qualità massima (4K)</option></select><span id="format-info" class="mute"></span></div>
       <div class="row"><label class="l">Titolo</label><input type="text" id="f-title" class="grow"><label class="mute">Sottotitolo</label><input type="text" id="f-subtitle" class="grow"></div>
       <div class="row"><label class="l">📍 Luoghi</label><select id="f-place" title="Dettaglio del luogo mostrato nel video (vale per anteprime e render)"><option value="localita">località: luogo • quartiere, città, paese</option><option value="quartiere">quartiere, città, paese</option><option value="citta">città, paese</option><option value="paese">solo paese</option></select><span id="place-ex" class="mute"></span></div>
       <div class="row"><label class="l">Stima</label><span id="estimate" class="mute"></span></div>
@@ -1343,7 +1342,6 @@ main{padding:14px 16px 160px}
     <label class="chk"><input type="checkbox" data-o="offline">Offline</label>
     <label class="chk"><input type="checkbox" data-o="cpu">Solo CPU</label>
     <label class="chk" title="Quando due file hanno lo stesso nome (es. IMG_1234), abbinali come stesso scatto solo se vengono dalla stessa cartella e dallo stesso dispositivo">Abbina per nome <select data-o="name_match"><option value="strict">prudente</option><option value="loose">sempre</option><option value="off">mai</option></select></label>
-    <label class="chk" title="Formato del video finale (le anteprime restano a 720p e 360p)">Formato video <select data-o="output_format"><option value="1080p">Full HD 1080p (1920×1080)</option><option value="2k">2K (2560×1440)</option><option value="4k">4K (3840×2160)</option><option value="youtube">YouTube, qualità massima (4K)</option></select></label>
     <label class="chk">Sfondo verticali <select data-o="vertical_bg"><option>blur</option><option>dark</option><option>black</option></select></label>
     <label class="chk" title="Quanto dettaglio mostrare nella fascia del luogo durante il video">Dettaglio luoghi <select data-o="place_detail"><option value="localita">località (luogo, quartiere, città, paese)</option><option value="quartiere">quartiere, città, paese</option><option value="citta">città, paese</option><option value="paese">solo paese</option></select></label>
   </div>
@@ -1589,7 +1587,7 @@ async function openProject(name){
   else mw.style.display="none";
   $("#f-title").value=S.data.title||"";$("#f-subtitle").value=S.data.subtitle||"";
   $("#f-place").value=opt("place_detail","localita");placeExample();
-  $("#f-format").value=opt("output_format","")||RES_FORMAT[opt("resolution","")]||"1080p";formatInfo();
+  $("#f-format").value=S.preview&&S.preview.name===name?S.preview.format:opt("output_format","")||RES_FORMAT[opt("resolution","")]||"1080p";formatInfo();
   $("#f-rec").checked=opt("recursive",true)!==false;$("#f-noraw").checked=!opt("include_raw",false);
   $("#btn-fit").textContent=T`⏱ Adatta foto MP3 (${opt("min_photo_dur",3)}-${opt("max_photo_dur",5)}s)`;
   render();checkOutput();mp3Duration();setSaveState();
@@ -1606,11 +1604,14 @@ async function save(){
 function placeLabel(e,d){const loc=e.location_name||"";if(!d||d==="localita"||e.kind==="map"||(e.user_edits||[]).includes("location_name")||loc.startsWith("In navigazione")||!e.city_name)return loc;
   const same=(a,b)=>a&&b&&a.trim().toLowerCase()===b.trim().toLowerCase();const c=e.city_name,p=e.country||"";if(d==="paese")return p||c;
   const parts=(d==="quartiere"&&e.district&&!same(e.district,c))?[e.district]:[];parts.push(c);if(p&&!same(p,c))parts.push(p);return parts.join(", ");}
-const FORMAT_LABEL={"1080p":"1080p","2k":"2K","4k":"4K",youtube:"YouTube"},RES_FORMAT={"2560x1440":"2k","3840x2160":"4k"};
-const renderTitle=()=>T`Render ${FORMAT_LABEL[$("#f-format").value]}`;
-function formatInfo(){const f=$("#f-format").value;$("#btn-render").textContent="🎬 "+renderTitle();
-  $("#format-info").textContent=f==="youtube"?T("impostazioni consigliate da YouTube: il file è molto grande e il render è lento"):f==="4k"?T("render molto più lento e file più grande del 1080p"):f==="2k"?T("render più lento e file più grande del 1080p"):"";}
-$("#f-format").addEventListener("change",()=>{S.data.options=S.data.options||{};S.data.options.output_format=$("#f-format").value;formatInfo();markDirty();});
+const FORMAT_LABEL={"1080p":"1080p","2k":"2K","4k":"4K",youtube:"YouTube"},RES_FORMAT={"2560x1440":"2k","3840x2160":"4k"},PREVIEW_MODE={"360p":"preview360","720p":"preview"};
+const renderTitle=()=>{const f=$("#f-format").value;return PREVIEW_MODE[f]?T`Anteprima ${f}`:T`Render ${FORMAT_LABEL[f]}`;};
+function formatInfo(){const f=$("#f-format").value;
+  $("#f-format").title=PREVIEW_MODE[f]?T("anteprima veloce a 15 fps, salvata in un file separato"):f==="youtube"?T("impostazioni consigliate da YouTube: il file è molto grande e il render è lento"):f==="4k"?T("render molto più lento e file più grande del 1080p"):f==="2k"?T("render più lento e file più grande del 1080p"):T("Formato del video finale");}
+// il formato finale si salva nel progetto; l'anteprima vale solo finche' la pagina resta aperta
+$("#f-format").addEventListener("change",()=>{formatInfo();if(!S.data)return;const f=$("#f-format").value;
+  if(PREVIEW_MODE[f]){S.preview={name:S.name,format:f};return;}
+  S.preview=null;S.data.options=S.data.options||{};S.data.options.output_format=f;markDirty();});
 function placeExample(){const e=(S.data.entries||[]).find(x=>x.kind!=="map"&&x.city_name&&(x.location_name||"").includes(" • "))||(S.data.entries||[]).find(x=>x.kind!=="map"&&x.city_name);$("#place-ex").textContent=e?T("es. ")+placeLabel(e,$("#f-place").value):"";}
 $("#f-place").addEventListener("change",()=>{S.data.options=S.data.options||{};S.data.options.place_detail=$("#f-place").value;placeExample();markDirty();});
 $("#f-music").addEventListener("change",()=>{markDirty();mp3Duration();});
@@ -2208,11 +2209,11 @@ async function createProject(){
 
 // ---------- runner ----------
 $("#btn-reanalyze").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"analyze"});S.pendingOpen=S.name;startPolling(T("Ri-analisi"));}catch(e){toast(e.message);}};
-$("#btn-preview").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"preview"});startPolling(T("Anteprima 720p"));}catch(e){toast(e.message);}};
-$("#btn-preview360").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"preview360"});startPolling(T("Anteprima 360p"));}catch(e){toast(e.message);}};
 $("#btn-render").onclick=async()=>{
-  if(!S.name)return;await save();const j=await checkOutput();
-  const go=async out=>{closeModal("m-over");try{const r=await post("/api/run",{name:S.name,mode:"render",output:out});startPolling(renderTitle());if(out!==S.data.output){$("#f-output").value=r.output;S.data.output=r.output;markDirty();}}catch(e){toast(e.message);}};
+  if(!S.name)return;const mode=PREVIEW_MODE[$("#f-format").value],title=renderTitle();await save();
+  if(mode){try{await post("/api/run",{name:S.name,mode});startPolling(title);}catch(e){toast(e.message);}return;}
+  const j=await checkOutput();
+  const go=async out=>{closeModal("m-over");try{const r=await post("/api/run",{name:S.name,mode:"render",output:out});startPolling(title);if(out!==S.data.output){$("#f-output").value=r.output;S.data.output=r.output;markDirty();}}catch(e){toast(e.message);}};
   if(j&&j.exists){$("#o-text").innerHTML=T`<code>${esc(j.path)}</code> (${j.size_mb} MB) esiste già. Vuoi sovrascriverlo o salvare come <code>${esc(j.v2_path.split(/[\\/]/).pop())}</code>?`;
     $("#o-over").onclick=()=>go(j.path);$("#o-v2").onclick=()=>go(j.v2_path);openModal("m-over");}
   else go(S.data.output||$("#f-output").value.trim());
@@ -2220,14 +2221,14 @@ $("#btn-render").onclick=async()=>{
 function startPolling(title){
   $("#jobpanel").style.display="block";$("#jobtitle").textContent=title;$("#joblog").textContent="";$("#player").style.display="none";S.job.since=0;
   $("#btn-cancel").style.display="";clearInterval(S.job.poll);S.job.poll=setInterval(pollJob,700);pollJob();
-  ["btn-reanalyze","btn-preview360","btn-preview","btn-render"].forEach(id=>$("#"+id).disabled=true);
+  ["btn-reanalyze","btn-render"].forEach(id=>$("#"+id).disabled=true);
 }
 async function pollJob(){
   let j;try{j=await api("/api/job?since="+S.job.since);}catch(e){return;}
   S.job.since=j.next;const log=$("#joblog");if(j.lines.length){log.textContent+=j.lines.join("\n")+"\n";log.scrollTop=log.scrollHeight;}
   $("#jobbar").style.width=j.progress+"%";$("#jobpct").textContent=j.progress.toFixed(0)+"%";$("#jobstage").textContent=TD(j.stage);$("#jobeta").textContent=j.eta?"ETA "+j.eta:"";
   if(j.status!=="running"){
-    clearInterval(S.job.poll);$("#btn-cancel").style.display="none";["btn-reanalyze","btn-preview360","btn-preview","btn-render"].forEach(id=>$("#"+id).disabled=false);
+    clearInterval(S.job.poll);$("#btn-cancel").style.display="none";["btn-reanalyze","btn-render"].forEach(id=>$("#"+id).disabled=false);
     if(j.status==="done"){$("#jobtitle").textContent+=" ✓";if(j.output&&j.output_exists){showVideo(j.output);checkOutput();}
       if(j.mode==="analyze"){const n=S.pendingOpen||S.name;S.dirty=false;await loadList(n);toast(T("Analisi completata"));}}
     else if(j.status==="error"){$("#jobtitle").textContent+=T(" ✕ errore");log.style.display="block";}

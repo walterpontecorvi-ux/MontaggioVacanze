@@ -45,10 +45,12 @@ def test_format_survives_reanalysis():
     assert web.cli_flags_from_options({"output_format": "boh"}) == []
 
 
-def test_page_offers_every_format():
-    for sel in ('id="f-format"', 'data-o="output_format"'):
-        block = web.INDEX_HTML.split(sel, 1)[1].split("</select>", 1)[0]
-        assert re.findall(r'value="(\w+)"', block) == list(mv.OUTPUT_FORMATS)
+def test_page_has_one_format_menu_and_one_render_button():
+    header = web.INDEX_HTML.split("<header>", 1)[1].split("</header>", 1)[0]
+    menu, after = header.split('id="f-format"', 1)[1].split("</select>", 1)
+    assert re.findall(r'value="(\w+)"', menu) == ["360p", "720p", *mv.OUTPUT_FORMATS]
+    assert re.findall(r'<button id="([\w-]+)"', after) == ["btn-render"]
+    assert "btn-preview" not in web.INDEX_HTML and web.INDEX_HTML.count('id="f-format"') == 1
 
 
 def _encode(tmp_path, youtube):

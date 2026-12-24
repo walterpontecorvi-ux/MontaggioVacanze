@@ -170,11 +170,13 @@ Tutte le opzioni: `python montaggio_vacanze.py --help`.
   nelle foto** si aggiungono luoghi con nome e coordinate (copiate da Google Maps). Le mappe inserite a mano
   (`map_manual` nel manifest) restano al loro posto dopo **🔄 Ri-analizza**, sostituiscono una mappa automatica nello
   stesso punto e vengono rese anche con le mappe automatiche disattivate. Tutto offline (confini Natural Earth).
-- **🖥 Formato** (v5.12): risoluzione del video finale, salvata nel progetto (`output_format`; da riga di comando
-  `--format`). Le anteprime restano a 720p e 360p.
+- **Formato e 🎬 RENDER** (v5.13): nella barra in alto, sempre visibile, un menu con il formato e un solo pulsante. 360p e 720p
+  sono anteprime veloci (file `*_preview.mp4`), gli altri il video finale. Il formato finale resta salvato nel progetto
+  (`output_format`; da riga di comando `--format`), la scelta di un'anteprima no.
 
   | Formato | Risoluzione | Quando usarlo |
   |---|---|---|
+  | 360p, 720p | 640×360, 1280×720 | anteprime a 15 fps per controllare il montaggio |
   | 1080p (predefinito) | 1920×1080 | il più veloce, va bene ovunque |
   | 2K | 2560×1440 | monitor QHD |
   | 4K | 3840×2160 | TV 4K |
