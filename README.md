@@ -31,6 +31,7 @@ python manifest_editor_web.py        # http://127.0.0.1:8090 (si apre da solo in
 python montaggio_vacanze.py --from-manifest sardegna.json --preview   # anteprima 720p veloce
 python montaggio_vacanze.py --from-manifest sardegna.json --preview --preview-res 360   # anteprima 360p, ancora piu' rapida
 python montaggio_vacanze.py --from-manifest sardegna.json             # render finale 1080p
+python montaggio_vacanze.py --from-manifest sardegna.json --format 4k         # oppure 2k, youtube
 
 # test
 python -m pytest -q tests/
@@ -164,7 +165,21 @@ Tutte le opzioni: `python montaggio_vacanze.py --help`.
   nelle foto** si aggiungono luoghi con nome e coordinate (copiate da Google Maps). Le mappe inserite a mano
   (`map_manual` nel manifest) restano al loro posto dopo **🔄 Ri-analizza**, sostituiscono una mappa automatica nello
   stesso punto e vengono rese anche con le mappe automatiche disattivate. Tutto offline (confini Natural Earth).
-- Analisi, anteprima 720p e render 1080p con barra di avanzamento, log, Annulla e player con download.
+- **🖥 Formato** (v5.12): risoluzione del video finale, salvata nel progetto (`output_format`; da riga di comando
+  `--format`). Le anteprime restano a 720p e 360p.
+
+  | Formato | Risoluzione | Quando usarlo |
+  |---|---|---|
+  | 1080p (predefinito) | 1920×1080 | il più veloce, va bene ovunque |
+  | 2K | 2560×1440 | monitor QHD |
+  | 4K | 3840×2160 | TV 4K |
+  | YouTube | 3840×2160 | file da caricare: impostazioni consigliate da YouTube |
+
+  Il formato YouTube segue la [guida ufficiale](https://support.google.com/youtube/answer/1722171): H.264 High, GOP chiuso
+  di mezzo secondo, 2 B-frame, colori BT.709, audio AAC 384 kbit/s a 48 kHz, faststart senza edit list, qualità più alta
+  del 4K normale (CRF 17 invece di 20). Esce in 4K anche se foto e video sono Full HD, perché YouTube
+  assegna ai caricamenti 4K un bitrate molto più alto. 2K, 4K e YouTube richiedono più tempo, memoria e spazio.
+- Analisi, anteprime e render finale con barra di avanzamento, log, Annulla e player con download.
 
 ### Lingua dell'interfaccia
 

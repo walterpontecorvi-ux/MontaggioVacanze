@@ -241,6 +241,11 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
   crossfade in NumPy; i frame RGB vanno a ffmpeg via pipe (yuv420p, `+faststart`, capitoli, audio WAV mixato codificato AAC 192k).
 - Encoder GPU reale verificato con un piccolo encode di prova: `h264_nvenc`, `h264_qsv`, `h264_amf` (Linux/Windows),
   `h264_videotoolbox` (macOS), con fallback `libx264` (`--cpu`, `--preset`, CRF 20; 26 in anteprima).
+- `--format 1080p|2k|4k|youtube` (manifest `output_format`): 1920×1080, 2560×1440, 3840×2160; `youtube` = 3840×2160 con le
+  impostazioni di https://support.google.com/youtube/answer/1722171 (CRF 17, GOP chiuso fps/2, 2 B-frame, AAC 384k 48 kHz,
+  niente edit list). Vince su `--resolution`; un `--resolution` esplicito da CLI vince sul formato salvato nel manifest.
+- Tutti gli MP4 sono convertiti e marcati BT.709 a gamma limitata. Misure fisse in pixel (mappe, ombre) scalate con
+  l'altezza sopra 1080 (`px_scale`), cache dei fotogrammi ridotte in proporzione (`cache_slots`).
 - `--resolution 1920x1080`, `--fps 30`. `--preview` = 1280×720 a 15 fps ultrafast; `--preview-res 360|720`
   (360 = 640×360, ancora più rapida).
 - Avanzamento: classe `ProgressLogger` che stampa ogni 10% con ETA; se la variabile `MV_PROGRESS_FINE=1` stampa
@@ -259,7 +264,7 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
 --time-offset "DISPOSITIVO=+1h" (ripetibile)
 --no-map  --map-min-items 3  --map-min-km 30          --vertical-bg dark|blur|black   --vertical-crop 0.12
 --no-chapters  --no-trim-silence  --no-beat-sync      --no-video-audio  --video-audio-volume 1.0  --duck-level 0.3
---resolution 1920x1080  --fps 30  --cpu  --preset medium  --preview  --preview-res 360|720
+--format 1080p|2k|4k|youtube  --resolution 1920x1080  --fps 30  --cpu  --preset medium  --preview  --preview-res 360|720
 --dry-run  --export-manifest JSON  --from-manifest JSON  --debug  --log-file [PERCORSO]  --version
 ```
 Flussi:
@@ -280,7 +285,7 @@ Flussi:
    "keep_duplicates": false, "straighten": true, "fix_anomalies": true, "offline": false, "name_match": "strict",
    "infer_location_min": 120.0, "infer_location_other_min": 20.0, "map": true, "map_min_items": 3, "map_min_km": 30.0,
    "vertical_bg": "blur", "vertical_crop": 0.12, "trim_silence": true, "beat_sync": true, "chapters": true,
-   "fps": 30.0, "resolution": "1920x1080", "preset": "medium", "cpu": false, "video_audio": true, "duck_level": 0.3 },
+   "fps": 30.0, "resolution": "1920x1080", "output_format": "", "preset": "medium", "cpu": false, "video_audio": true, "duck_level": 0.3 },
  "music": [ {"path": "...", "name": "...", "duration": 180.2, "trim_start": 0.4, "...": "..."} ],
  "stats": { "km": 0, "stops": 0, "photos": 0, "videos": 0 },
  "time_offsets": { "Canon EOS 200D": -7200 },
@@ -344,7 +349,7 @@ API (JSON `{"ok": ..., "error": ...}`; errori 400/404/500 con messaggio in itali
 | POST | `/api/open-project` | `{path}` di un .json progetto ovunque: la cartella progetti diventa la sua |
 | GET/POST | `/api/manifest?name=` | legge / salva un progetto (salvataggio con backup `.bak`) |
 | POST | `/api/new-project` | crea il progetto (nome, media_dir, music_dir, output, titolo, opzioni) e avvia l'analisi |
-| POST | `/api/run` | `mode` = `analyze` (ri-analisi conservando le modifiche), `preview` (720p, file `*_preview.mp4`), `preview360`, `render` (1080p, con `output` facoltativo; crea la cartella padre) |
+| POST | `/api/run` | `mode` = `analyze` (ri-analisi conservando le modifiche), `preview` (720p, file `*_preview.mp4`), `preview360`, `render` (formato scelto nel progetto, con `output` facoltativo; crea la cartella padre) |
 | GET | `/api/job?since=N` | stato del job: status idle/running/done/error/cancelled, progress, stage, ETA, righe di log nuove, output, output_exists |
 | POST | `/api/cancel` | annulla il job (kill del gruppo di processi; su Windows CTRL_BREAK) |
 | GET | `/api/browse?kind=media|music|output&path=` | browser delle cartelle del server con scorciatoie (Home, Progetto, Scrivania, Scaricati, Video, Immagini, /mnt, /media, lettere di unità su Windows, /Volumes su macOS) e conteggio rapido media/mp3/mp4 con limite di tempo |
@@ -410,7 +415,7 @@ Interfaccia (tutto in italiano):
   Rimuovi filtro; schede con barra "⛔ FUORI FILTRO" + "+ Forza" e motivo nella nota; filtro rapido "Fuori filtro";
   `inVideo(e) = include && !filterReason(e)` usato per conteggi, stima e "Adatta foto MP3"; `/api/manifests` conta
   gli elementi nel video con lo stesso filtro (`count_in_video`). Test in `tests/test_user_filter.py`.
-- Pulsanti Analisi, Anteprima 720p, Anteprima 360p, Render 1080p con barra di avanzamento, fase, ETA, log scorrevole,
+- Pulsanti Analisi, Anteprima 720p, Anteprima 360p, Render (con il formato scelto in «🖥 Formato»: 1080p, 2K, 4K, YouTube) con barra di avanzamento, fase, ETA, log scorrevole,
   Annulla e player finale con link di download. Al ricaricamento della pagina, se un job è in corso, riprende a seguirlo.
 
 - v5.8: preferenze in comune con la CLI (`mv.settings_path/load_settings/save_settings`); cartella iniziale
@@ -483,7 +488,7 @@ Almeno questi test (33 nell'originale):
 2. `.venv/bin/python -m pytest -q tests/` passa al 100% senza rete.
 3. `python montaggio_vacanze.py --help` e `python manifest_editor_web.py --help` funzionano; `--version` stampa
    `MontaggioVacanze 5.7.0`.
-4. Il flusso completo (analisi → revisione nella web app → anteprima 360p/720p → render 1080p) produce un MP4 H.264
+4. Il flusso completo (analisi → revisione nella web app → anteprima 360p/720p → render finale) produce un MP4 H.264
    con audio AAC, capitoli e `*_capitoli.txt`, sia con encoder GPU sia con `--cpu`.
 5. Con `--offline` o senza rete tutto funziona (etichette a coordinate se manca il DB, nessuna eccezione).
 6. Foto con lo stesso nome provenienti da telefoni diversi non vengono abbinate né escluse a vicenda; i luoghi dedotti
