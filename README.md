@@ -126,6 +126,11 @@ Tutte le opzioni: `python montaggio_vacanze.py --help`.
   media. Senza radici basta scegliere con **Sfoglia…** dove sta la cartella media su questo PC: il badge
   «⚠ non trovata su questo PC» segnala il problema e dopo la scelta i file vengono ritrovati da soli. Le radici sono
   salvate in `studio.json` (chiave `media_roots`) o nella variabile `MONTAGGIO_MEDIA_ROOTS="FOTO=/x;MUSICA=/y"`.
+- **🎬 Cartella dei video finali** (v5.11): nella finestra 🗂 Radici media si sceglie dove i nuovi progetti salvano il
+  video su **questo** PC (chiave `output_dir` di `studio.json` o variabile `MONTAGGIO_OUTPUT_DIR`); se è vuota, il video va
+  accanto al progetto. I progetti già creati tengono il loro output, salvo quando quella cartella non esiste su questo PC:
+  allora si usa la cartella dei video, con lo stesso nome di file. Se la cartella dei video non è disponibile (disco o
+  condivisione di rete non montati) anteprima e render si fermano con un errore, invece di crearla sul disco di sistema.
 - **📁＋ Nuova cartella** (v5.8): nel selettore delle cartelle si può creare una cartella nuova dentro quella aperta.
 - **Cartella media** (v5.6): nel browser, in Nuovo Progetto e nel pannello del progetto ci sono le caselle **Includi
   sottocartelle** e **Escludi RAW** (entrambe spuntate di default); il browser mostra quanti file ci sono nella cartella, nelle
