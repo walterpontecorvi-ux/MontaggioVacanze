@@ -1135,3 +1135,55 @@ def test_overlay_place_uses_same_font_as_date(monkeypatch):
     mv.OverlayCache(1920, 1080).get(place, when)
     style = {t: [d[1:] for d in drawn if d[0] == t] for t in (place, when)}
     assert len(style[place]) == 2 and style[place] == style[when]
+
+
+def test_poi_names_italian_not_english(tmp_path, monkeypatch):
+    import sqlite3
+    import urllib.parse as up
+    db = sqlite3.connect(str(tmp_path / "geonames_it.sqlite"))
+    db.execute("CREATE TABLE places (id INTEGER PRIMARY KEY, name TEXT, name_it TEXT, lat REAL, lon REAL, fcode TEXT, cc TEXT, admin1 TEXT, pop INTEGER)")
+    db.execute("INSERT INTO places VALUES (1, 'Savona', 'Savona', 44.3079, 8.4810, 'PPLA2', 'IT', '08', 60000)")
+    db.commit()
+    db.close()
+    calls = []
+
+    def fake_get(url, timeout=30.0, headers=None):
+        q = dict(up.parse_qsl(up.urlparse(url).query))
+        calls.append(q)
+        if "wikidata" in url:
+            if q.get("list") == "search":
+                assert q["srsearch"] == "haswbstatement:P1566=777"
+                return json.dumps({"query": {"search": [{"title": "Q9"}]}}).encode()
+            return json.dumps({"entities": {q["ids"]: {"labels": {"it": {"value": "Torre del Brandale"}}}}}).encode()
+        if float(q["lat"]) > 44.305:  # Priamar: niente name:it, nome locale italiano, name:en inglese
+            return json.dumps({"category": "historic", "type": "castle",
+                               "name": "Fortezza del Priamar" if q["accept-language"] == "it" else "Priamar Fortress",
+                               "namedetails": {"name": "Fortezza del Priamar", "name:en": "Priamar Fortress"},
+                               "boundingbox": ["44.300", "44.310", "8.470", "8.490"],
+                               "address": {"city": "Savona", "country": "Italia", "country_code": "it"}}).encode()
+        return json.dumps({"category": "highway", "type": "residential", "name": "Via Pia",
+                           "address": {"road": "Via Pia", "city": "Savona", "country": "Italia", "country_code": "it"}}).encode()
+
+    monkeypatch.setattr(mv, "http_get", fake_get)
+    monkeypatch.setattr(mv.time, "sleep", lambda s: None)
+    geo = mv.LocalItalianGeoDB(cache_dir=tmp_path, offline=False, auto_download=False)
+    # risposta salvata da una versione precedente con il nome inglese: viene richiesta di nuovo
+    cache = sqlite3.connect(str(geo.poi_cache_path))
+    cache.execute("INSERT INTO osm_rev VALUES (?,?,?)", (geo._rev_cell(44.3065, 8.4790), json.dumps(
+        {"poi": "Priamar Fortress", "poi_wd": "", "district": "", "subdivision": "", "city": "Savona",
+         "country": "Italia", "cc": "IT"}), "x"))
+    # POI GeoNames con nome inglese: etichetta italiana via Wikidata (P1566 = id GeoNames)
+    cache.execute("INSERT INTO gn_poi VALUES (777, 'IT', 'Brandale Tower', 44.3085, 8.4820, 'TOWR')")
+    cache.execute("INSERT INTO gn_done VALUES ('IT')")
+    cache.commit()
+    cache.close()
+    r = geo.lookup(44.3065, 8.4790, accuracy_m=10)
+    assert r["location_name"] == "Fortezza del Priamar • Savona, Italia", r
+    assert calls[0]["accept-language"] == "it"  # in Italia basta la richiesta in italiano
+    r = geo.lookup(44.3040, 8.4820, accuracy_m=10)
+    assert r["location_name"] == "Torre del Brandale • Savona, Italia", r
+    n = len(calls)
+    geo2 = mv.LocalItalianGeoDB(cache_dir=tmp_path, offline=False, auto_download=False)
+    assert geo2.lookup(44.3065, 8.4790, accuracy_m=10)["location_name"] == "Fortezza del Priamar • Savona, Italia"
+    assert geo2.lookup(44.3040, 8.4820, accuracy_m=10)["location_name"] == "Torre del Brandale • Savona, Italia"
+    assert len(calls) == n  # tutto dalla cache permanente
