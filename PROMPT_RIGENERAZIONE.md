@@ -275,7 +275,7 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
 --no-map  --map-min-items 3  --map-min-km 30          --vertical-bg dark|blur|black   --vertical-crop 0.12
 --no-chapters  --no-trim-silence  --no-beat-sync      --no-video-audio  --video-audio-volume 1.0  --duck-level 0.3
 --format 1080p|2k|4k|youtube  --resolution 1920x1080  --fps 30  --cpu  --preset medium  --preview  --preview-res 360|720
---dry-run  --export-manifest JSON  --from-manifest JSON  --refresh-manifest JSON  --debug  --log-file [PERCORSO]  --version
+--dry-run  --export-manifest JSON  --from-manifest JSON  --refresh-manifest JSON  --reanalyze-manifest JSON  --new-timeline JSON  --debug  --log-file [PERCORSO]  --version
 ```
 Flussi:
 - tutto automatico: `--media-dir ... --music-dir ... -o out.mp4 --title "..."`;
@@ -291,6 +291,14 @@ Flussi:
   raddrizzamento manuali. Nessun ricalcolo di selezione, durate e mappe; oltre metà dei file mancanti = errore senza
   modifiche. Alla fine stampa `[REFRESH] {"renamed":..,"changed":..,"added":..,"removed":..,"reset":..}`.
   Test in `tests/test_user_refresh.py`.
+- ri-analisi non distruttiva (v5.15): `--reanalyze-manifest progetto.json` = `refresh_manifest(..., reanalyze=True)`. Rilegge anche i
+  file uguali (`_update_analysis`: solo dati dell'analisi) e ricalcola i luoghi (`_relocate`: etichette a mano intatte, nome vecchio
+  se OSM non risponde, città rinominate anche nelle mappe). Selezione, durate, ordine, mappe e orari non cambiano; `[REFRESH]` ha
+  anche `places`.
+- nuova timeline (v5.15): `--new-timeline progetto.json [--export-manifest nuovo.json]`: analisi completa scritta in
+  `versioned_path` (`_V2`, `_V3`…, sempre dopo l'ultima versione presente), originale intatto, output con lo stesso numero. Riporta
+  impostazioni e correzioni ai singoli media, non `TIMELINE_EDITS` (include, duration, note, filter_override) né le mappe a mano.
+  Test in `tests/test_user_timeline.py`.
 
 ## 5. Formato del manifest (JSON, UTF-8, `ensure_ascii=False`, indent 1)
 
@@ -367,7 +375,7 @@ API (JSON `{"ok": ..., "error": ...}`; errori 400/404/500 con messaggio in itali
 | POST | `/api/open-project` | `{path}` di un .json progetto ovunque: la cartella progetti diventa la sua |
 | GET/POST | `/api/manifest?name=` | legge / salva un progetto (salvataggio con backup `.bak`) |
 | POST | `/api/new-project` | crea il progetto (nome, media_dir, music_dir, output, titolo, opzioni) e avvia l'analisi |
-| POST | `/api/run` | `mode` = `analyze` (ri-analisi conservando le modifiche), `refresh` (aggiorna la lista; il riepilogo è in `result` di `/api/job`), `preview` (720p, file `*_preview.mp4`), `preview360`, `render` (formato scelto nel progetto, con `output` facoltativo; crea la cartella padre) |
+| POST | `/api/run` | `mode` = `reanalyze` (ri-analisi che conserva la timeline; `analyze` è lo stesso, salvo progetto ancora vuoto = prima analisi), `new-timeline` (nuovo progetto `_Vn`, il cui nome è in `name` di `/api/job`), `refresh` (aggiorna la lista; il riepilogo è in `result` di `/api/job`), `preview` (720p, file `*_preview.mp4`), `preview360`, `render` (formato scelto nel progetto, con `output` facoltativo; crea la cartella padre) |
 | GET | `/api/job?since=N` | stato del job: status idle/running/done/error/cancelled, progress, stage, ETA, righe di log nuove, output, output_exists |
 | POST | `/api/cancel` | annulla il job (kill del gruppo di processi; su Windows CTRL_BREAK) |
 | GET | `/api/browse?kind=media|music|output&path=` | browser delle cartelle del server con scorciatoie (Home, Progetto, Scrivania, Scaricati, Video, Immagini, /mnt, /media, lettere di unità su Windows, /Volumes su macOS) e conteggio rapido media/mp3/mp4 con limite di tempo |
@@ -388,7 +396,8 @@ Interfaccia (tutto in italiano):
   **Escludi RAW** (spuntata) -> opzioni `recursive`/`include_raw`; nel browser i conteggi «Qui / nelle N sottocartelle /
   RAW» e «Verranno letti ...» (`quick_counts` restituisce media_here, media_sub, raw_here, raw_sub, subdirs).
 - **＋ Nuovo Progetto** (campo Cartella progetto, cartella media obbligatoria, analisi automatica) e **🔄 Ri-analizza**
-  (le modifiche manuali restano). **📋 Aggiorna lista** accanto alla cartella media (v5.14): job `refresh`, avviso con il riepilogo.
+  (timeline e modifiche manuali restano), **✨ Nuova timeline** (proposta automatica in `_Vn.json`, poi aperta). Durante i job che
+  riscrivono il progetto la scheda è `inert` e il server rifiuta i salvataggi. **📋 Aggiorna lista** accanto alla cartella media (v5.14): job `refresh`, avviso con il riepilogo.
 - (v5.14) Lightbox dei video: **↺/↻ Ruota**; il riquadro è girato via CSS e riproduci/pausa e posizione stanno nel pannello.
 - Campi Media, MP3 e Output con il browser delle cartelle. Badge live sull'output (`✓ Nuovo file` / `⚠ Esiste già`),
   **▶ Apri MP4**, conferma prima di sovrascrivere (`Sovrascrivi` / `Usa _v2.mp4` / `Annulla`).
@@ -418,7 +427,7 @@ Interfaccia (tutto in italiano):
   (orario manuale a metà tra i due vicini, o ±1 s), annulla per file e per fotocamera, posizione "n di N". Pulsante
   **🕒 Orari fotocamere** con tabella dispositivi (file, intervallo orari originali, correzione testuale) e "Applica e
   riordina". Filtro "Orario corretto" e icona 🕒 sulla data delle card. Dopo ogni modifica la timeline si riordina
-  in JS con la stessa logica di Python (mappe agganciate all'elemento successivo) e un avviso suggerisce Ri-analizza
+  in JS con la stessa logica di Python (mappe agganciate all'elemento successivo) e un avviso suggerisce Nuova timeline
   per ricalcolare le mappe. Le frecce e lo Spazio non vengono intercettati mentre si scrive nei campi data/numero.
 - **⛔ Filtro media** (v5.7, manifest `media_filter` = `{enabled, date_from, date_to, exclude_days[], exclude_ranges[{from,to}],
   exclude_devices[], exclude_kinds["photo"|"video"], exclude_folders[], exclude_undated}`; per elemento `filter_override`).

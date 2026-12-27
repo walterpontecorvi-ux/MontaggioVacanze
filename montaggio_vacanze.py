@@ -46,7 +46,7 @@ import zipfile
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
 
@@ -86,7 +86,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.14.1"
+APP_VERSION = "5.15.0"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -3900,8 +3900,11 @@ def load_manifest(path: Path) -> Dict[str, Any]:
     return data
 
 
-def merge_user_edits(new_entries: List[TimelineEntry], old_path: Path) -> int:
-    """Ri-analisi: conserva le modifiche dell'utente (campi elencati in user_edits) dal manifest precedente."""
+TIMELINE_EDITS = ("include", "duration", "note", "filter_override")  # scelte di montaggio, non correzioni al singolo media
+
+
+def merge_user_edits(new_entries: List[TimelineEntry], old_path: Path, skip: Sequence[str] = ()) -> int:
+    """Conserva le modifiche dell'utente (campi elencati in user_edits, tranne skip) dal manifest precedente."""
     if not Path(old_path).exists():
         return 0
     try:
@@ -3913,13 +3916,14 @@ def merge_user_edits(new_entries: List[TimelineEntry], old_path: Path) -> int:
     n = 0
     for e in new_entries:
         o = old.get(e.path) if e.kind != "map" else old_maps.get(e.id)
-        if o is None or not o.user_edits:
+        edits = [f for f in o.user_edits if f not in skip] if o is not None else []
+        if not edits:
             continue
-        for f in o.user_edits:
+        for f in edits:
             if hasattr(e, f):
                 setattr(e, f, getattr(o, f))
-        e.user_edits = list(o.user_edits)
-        if "include" in o.user_edits:
+        e.user_edits = edits
+        if "include" in edits:
             e.note = o.note
         n += 1
     return n
@@ -5067,7 +5071,11 @@ def run_analysis(args: argparse.Namespace) -> Tuple[List[TimelineEntry], List[Di
     with ThreadPoolExecutor(max_workers=workers) as ex:
         entries = list(ex.map(work, jobs))
     cache.close()
-    offsets, manual = load_time_corrections(Path(args.export_manifest) if args.export_manifest else None)
+    # progetto da cui riprendere le impostazioni: con --new-timeline e' quello originale, che resta com'e'
+    fresh_timeline = bool(getattr(args, "new_timeline", None))
+    src = args.new_timeline if fresh_timeline else args.export_manifest
+    prev = Path(src) if src else None
+    offsets, manual = load_time_corrections(prev)
     for spec in getattr(args, "time_offset", None) or []:
         dev, sep, val = str(spec).rpartition("=")
         if not sep or not dev.strip():
@@ -5097,21 +5105,21 @@ def run_analysis(args: argparse.Namespace) -> Tuple[List[TimelineEntry], List[Di
         deduplicate_entries(entries, name_match=args.name_match)
     music_files = list_music_files(args.music_dir)
     tracks = load_music_tracks(music_files, trim=not args.no_trim_silence) if music_files else []
-    if args.export_manifest and Path(args.export_manifest).exists():
-        n = merge_user_edits(entries, Path(args.export_manifest))
+    if prev and prev.exists():
+        n = merge_user_edits(entries, prev, skip=TIMELINE_EDITS if fresh_timeline else ())
         if n:
             LOG.info("Conservate le modifiche utente su %d elementi dal manifest precedente", n)
-    flt = load_media_filter(Path(args.export_manifest) if args.export_manifest else None, args)
+    flt = load_media_filter(prev, args)
     args.media_filter = flt
     filtered = apply_media_filter(entries, flt)
     if filtered:
         LOG.info("Filtro media: %d elementi fuori filtro (non usati per mappe e selezione sulla musica)", len(filtered))
     if not args.no_map:
         entries = insert_map_entries(entries, args.map_min_items, args.map_min_km)
-        if args.export_manifest and Path(args.export_manifest).exists():
-            merge_user_edits([e for e in entries if e.kind == "map"], Path(args.export_manifest))
-    if args.export_manifest and Path(args.export_manifest).exists():
-        n = restore_manual_maps(entries, Path(args.export_manifest))
+        if prev and prev.exists() and not fresh_timeline:
+            merge_user_edits([e for e in entries if e.kind == "map"], prev)
+    if prev and prev.exists() and not fresh_timeline:
+        n = restore_manual_maps(entries, prev)
         if n:
             LOG.info("Conservate %d mappe inserite a mano", n)
     mtot = music_total_duration(tracks)
@@ -5265,13 +5273,108 @@ def _insert_by_time(entries: List[TimelineEntry], e: TimelineEntry) -> None:
     entries.insert(pos, e)
 
 
-def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.ArgumentParser) -> Dict[str, int]:
+def _update_analysis(e: TimelineEntry, new: TimelineEntry) -> None:
+    """Porta in e i dati della nuova analisi senza toccare scelte di montaggio, orario e modifiche dell'utente."""
+    if new.ai_note.startswith(_UNREADABLE_NOTES):
+        return
+    for f in _CONTENT_FIELDS:
+        setattr(e, f, getattr(new, f))
+    if "straighten_deg" not in e.user_edits and not e.crop_rect:  # il ritaglio e' stato disegnato sulla foto gia' raddrizzata
+        e.straighten_deg = new.straighten_deg
+    e.device = e.device or new.device
+    if not e.has_gps and new.has_gps:
+        e.lat, e.lon, e.gps_accuracy_m, e.location_source = new.lat, new.lon, new.gps_accuracy_m, "gps"
+
+
+def _relocate(entries: Sequence[TimelineEntry], geo: LocalItalianGeoDB, args: argparse.Namespace, custom_names: Iterable[str]) -> int:
+    """Ricalcola i nomi dei luoghi di tutti i media e li riporta nelle mappe, che restano dove sono.
+
+    Le etichette scritte a mano non cambiano. Dove OpenStreetMap non risponde (offline, rete assente) si tiene il
+    nome gia' presente: quello ricavato dai soli dati locali e' meno preciso. Ritorna quanti media hanno cambiato luogo."""
+    media = [e for e in entries if e.kind != "map"]
+    before = {id(e): (e.location_name, e.city_name) for e in media}
+    notes = {id(e): e.note for e in media}
+    targets = []
+    pl = ProgressLogger("Geolocalizzazione", len(media))
+    for i, e in enumerate(media, 1):
+        if not e.location_name or not e.has_gps or geo.osm_reverse(e.lat, e.lon):
+            targets.append(e)
+        pl.update(i)
+    for e in targets:  # la nota "luogo dedotto da" verra' riscritta
+        e.note = " | ".join(t for t in e.note.split(" | ") if not t.startswith("≈ Luogo dedotto da "))
+    geolocate_entries(list(media), geo, infer_same_min=args.infer_location_min, infer_other_min=args.infer_location_other_min,
+                      targets=targets)
+    for e in targets:
+        if "≈ Luogo dedotto da " in notes[id(e)] and "≈ Luogo dedotto da " not in e.note:
+            e.note = notes[id(e)]
+    current = {e.city_name for e in media}
+    moves: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for e in media:
+        old_city = before[id(e)][1]
+        if old_city and e.city_name and old_city != e.city_name:
+            moves[old_city][e.city_name] += 1
+    keep = current | set(custom_names)
+    renamed = {old: max(new, key=lambda k: new[k]) for old, new in moves.items() if old not in keep}
+    for m in entries:
+        if m.kind != "map":
+            continue
+        a, b = m.map_from or {}, m.map_to or {}
+        auto_label = m.location_name == f"{a.get('name')} → {b.get('name')}"
+        single = m.location_name == a.get("name") == b.get("name")
+        for end in (a, b):
+            end_name = end.get("name")
+            if end_name in renamed:
+                end["name"] = renamed[end_name]
+        m.city_name = renamed.get(m.city_name, m.city_name)
+        if "location_name" not in m.user_edits and (auto_label or single):
+            m.location_name = a["name"] if single else f"{a['name']} → {b['name']}"
+    return sum(1 for e in media if (e.location_name, e.city_name) != before[id(e)])
+
+
+def versioned_path(path: Path, n: Optional[int] = None) -> Path:
+    """viaggio.json -> viaggio_V2.json, viaggio_V2.json -> viaggio_V3.json: sempre dopo l'ultima versione presente
+    nella cartella. Con n usa quel numero."""
+    path = Path(path)
+    m = re.match(r"^(.*?)(?:_v(\d+))?$", path.stem, re.IGNORECASE)
+    stem, used = m.group(1) or path.stem, int(m.group(2) or 1)
+    if n is None:
+        rx = re.compile(re.escape(stem) + r"_v(\d+)" + re.escape(path.suffix), re.IGNORECASE)
+        found = [rx.fullmatch(p.name) for p in path.parent.iterdir()] if path.parent.is_dir() else []
+        n = max([used] + [int(f.group(1)) for f in found if f]) + 1
+    return path.with_name(f"{stem}_V{n}{path.suffix}")
+
+
+def prepare_new_timeline(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """--new-timeline: prende cartelle, titoli e opzioni dal progetto e scrive la proposta in un nuovo file _Vn."""
+    src = Path(args.new_timeline).expanduser().resolve()
+    data = read_manifest_json(src)
+    apply_options_to_args(args, data.get("options") or {}, parser)
+    args.media_dir = args.media_dir or data.get("media_dir") or None
+    if not args.media_dir:
+        raise SystemExit("Il progetto non ha una cartella media")
+    args.music_dir = args.music_dir or data.get("music_dir") or None
+    args.title = args.title or data.get("title") or ""
+    if args.subtitle is None:
+        args.subtitle = data.get("subtitle") or None
+    dst = Path(args.export_manifest).expanduser().resolve() if args.export_manifest else versioned_path(src)
+    if dst.exists():
+        raise SystemExit(f"Esiste gia': {dst}")
+    if not args.output_explicit:
+        out = Path(data.get("output") or src.with_suffix(".mp4"))
+        num = re.search(r"_v(\d+)$", dst.stem, re.IGNORECASE)
+        args.output = str(versioned_path(out, int(num.group(1)) if num else None))
+    args.new_timeline, args.export_manifest, args.dry_run = str(src), str(dst), True
+
+
+def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.ArgumentParser, reanalyze: bool = False) -> Dict[str, int]:
     """Allinea la lista del manifest ai file sul disco senza rianalizzare quelli rimasti uguali.
 
     - rinominati o spostati: riconosciuti da dimensione+data (o dal contenuto), tengono analisi e modifiche dell'utente;
     - modificati (per esempio ruotati con ffmpeg): si rilegge solo quel file, tenendo selezione, note, luogo e orario;
     - nuovi: analizzati e inseriti al loro posto; eliminati: tolti dalla lista.
-    Selezione, durate, ordine e mappe degli altri elementi non cambiano."""
+    Selezione, durate, ordine e mappe degli altri elementi non cambiano.
+    Con reanalyze (Ri-analizza) si rileggono anche i file rimasti uguali: si aggiornano dati dell'analisi e nomi dei
+    luoghi, mentre la timeline e le modifiche dell'utente restano le stesse."""
     from concurrent.futures import ThreadPoolExecutor
     data = read_manifest_json(path)
     apply_options_to_args(args, data.get("options") or {}, parser)
@@ -5346,6 +5449,9 @@ def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.Argu
     jobs = [(kinds[p], p) for _, p in changed] + [(kinds[p], p) for p in free]
     fresh: Dict[Path, TimelineEntry] = {}
     params = ""
+    if reanalyze:
+        queued = {p for _, p in jobs}
+        jobs += [(kinds[p], p) for p in kinds if p not in queued]
     if jobs:
         LOG.info("Da analizzare: %d file su %d", len(jobs), len(kinds))
         ai = AIAnalyzer(offline=args.offline)
@@ -5370,7 +5476,7 @@ def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.Argu
     if len(lost) > 5 and len(lost) > len(media) / 2:
         cache.close()
         raise SystemExit(f"Mancano {len(lost)} file su {len(media)}: la lista non e' stata toccata. Controlla che il disco o la "
-                         "condivisione di rete sia montata e che la cartella media sia giusta. Se li hai davvero eliminati usa Ri-analizza.")
+                         "condivisione di rete sia montata e che la cartella media sia giusta. Se li hai davvero eliminati crea una Nuova timeline.")
     # --- 4. aggiornamento degli elementi ------------------------------------------------------------------------
     result = {"renamed": 0, "changed": len(changed), "added": len(free), "removed": len(lost), "reset": 0}
     offsets = data.get("time_offsets") or {}
@@ -5418,6 +5524,11 @@ def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.Argu
         if e not in lost and e.path in by_path:
             st = stats[by_path[e.path]]
             e.file_size, e.file_mtime = st.st_size, st.st_mtime
+    if reanalyze:
+        done = {id(e) for e, _ in changed}
+        for e in media:
+            if e not in lost and id(e) not in done and e.path in by_path:
+                _update_analysis(e, fresh[by_path[e.path]])
     if new_names:  # "Esclusa: stessa scena del video X": X ora si chiama in un altro modo
         rx = re.compile(r"(?<![\w.\-])(" + "|".join(re.escape(n) for n in sorted(new_names, key=len, reverse=True)) + r")(?![\w\-])")
         for e in entries:
@@ -5440,7 +5551,10 @@ def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.Argu
         LOG.info("Aggiunto: %s", e.rel_path)
     apply_time_corrections(added, offsets)
     locate += added
-    if locate:
+    if reanalyze:
+        places = [str(p.get("name") or "") for p in data.get("custom_places") or [] if isinstance(p, dict)]
+        result["places"] = _relocate(entries + reposition + added, LocalItalianGeoDB(offline=args.offline), args, places)
+    elif locate:
         geo = LocalItalianGeoDB(offline=args.offline) if any(e.has_gps for e in locate) else None
         geolocate_entries(known + reposition + added, geo, infer_same_min=args.infer_location_min,
                           infer_other_min=args.infer_location_other_min, targets=locate)
@@ -5467,8 +5581,10 @@ def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.Argu
     cache.close()
     touched = any(result.values())
     unsigned = any(isinstance(d, dict) and d.get("kind") != "map" and not d.get("file_size") for d in data.get("entries") or [])
+    new_entries = [e.to_dict() for e in entries]
+    touched = touched or (reanalyze and new_entries != data.get("entries"))
     if touched or resigned or unsigned:
-        data["entries"] = [e.to_dict() for e in entries]
+        data["entries"] = new_entries
         data["stats"] = trip_stats(entries, args.map_min_items)
         write_manifest_json(path, data, backup=touched)
     LOG.info("Lista aggiornata: %d rinominati, %d modificati, %d nuovi, %d tolti, %d invariati", result["renamed"], result["changed"],
@@ -5672,6 +5788,12 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--dry-run", action="store_true", help="solo analisi + manifest, niente video")
     g.add_argument("--export-manifest", metavar="JSON", help="salva il manifest dell'analisi")
     g.add_argument("--from-manifest", metavar="JSON", help="renderizza da un manifest (anche modificato con la web app)")
+    g.add_argument("--reanalyze-manifest", metavar="JSON",
+                   help="rianalizza i media di un manifest e aggiorna i nomi dei luoghi senza cambiare la timeline: selezione, "
+                        "durate, ordine, mappe e modifiche fatte a mano restano")
+    g.add_argument("--new-timeline", metavar="JSON",
+                   help="propone una nuova timeline automatica per un progetto e la salva in un nuovo file _V2.json, _V3.json... "
+                        "(o in --export-manifest); il progetto originale non viene toccato")
     g.add_argument("--refresh-manifest", metavar="JSON",
                    help="aggiorna la lista foto/video di un manifest senza rianalizzare tutto: ritrova i file rinominati o "
                         "spostati, rilegge solo quelli modificati, aggiunge i nuovi e toglie quelli eliminati; poi esce")
@@ -5710,10 +5832,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     title = args.title
     subtitle = args.subtitle
     try:
-        if args.refresh_manifest:
-            refresh_manifest(Path(args.refresh_manifest), args, parser)
+        if args.refresh_manifest or args.reanalyze_manifest:
+            refresh_manifest(Path(args.reanalyze_manifest or args.refresh_manifest), args, parser, reanalyze=bool(args.reanalyze_manifest))
             LOG.info("Lista aggiornata in %s", fmt_hms(time.time() - t0))
             return 0
+        if args.new_timeline:
+            prepare_new_timeline(args, parser)
+            title, subtitle = args.title, args.subtitle
         if args.from_manifest:
             man = load_manifest(Path(args.from_manifest))
             apply_options_to_args(args, man.get("options") or {}, parser)
@@ -5752,7 +5877,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 extra: Dict[str, Any] = {"time_offsets": dict(getattr(args, "time_offsets", None) or {})}
                 if getattr(args, "media_filter", None):
                     extra["media_filter"] = args.media_filter
-                places = load_custom_places(Path(args.export_manifest) if args.export_manifest else None)
+                places = load_custom_places(Path(args.new_timeline or args.export_manifest) if args.new_timeline or args.export_manifest else None)
                 if places:
                     extra["custom_places"] = places  # luoghi aggiunti a mano per le mappe: sopravvivono alla ri-analisi
                 export_manifest(mpath, entries, args, music_meta, extra=extra)
