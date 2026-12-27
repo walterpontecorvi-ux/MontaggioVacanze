@@ -147,6 +147,11 @@ subito prima dell'elemento che la seguiva.
   GeoNames, reverse Nominatim zoom 10 poi 13 (`extratags=1`): l'oggetto con lo stesso nome (confronto senza accenti,
   `_fold_name`) da' `name:it`, altrimenti l'etichetta `it` di Wikidata (`wbgetentities`, tag `wikidata`). I POI senza
   `name:it` portano `poi_wd` e usano l'etichetta Wikidata. Tabella cache `it_names (k, name, ts)`, anche negativi.
+- (v5.14.1) Reverse zoom 18 prima con `accept-language=it` (fallback di Nominatim = nome locale, italiano in Italia);
+  `it,en` solo se indirizzo o nome non sono latini (`_raw_has_non_latin`). POI: `name:it` > `name` locale > name
+  localizzato > `name:en` > `int_name` > `name:latin`. Le voci `osm_rev` con POI e senza `"v": 2` (`OSM_REV_VERSION`)
+  vengono richieste di nuovo. I POI GeoNames (nomi spesso inglesi) cercano su Wikidata l'elemento con
+  `haswbstatement:P1566=<id>` e ne usano l'etichetta `it` (cache `it_names`, chiave `gnwd:<id>`).
 - `parse_nominatim_reverse(data, lat, lon)` restituisce `{poi, district, subdivision, city, country, cc}`:
   comune = city > town > village > municipality; quartiere = suburb > quarter > neighbourhood > hamlet (frazione) >
   city_block; municipio/circoscrizione = city_district > borough, e un suburb che si chiama "Municipio …",
