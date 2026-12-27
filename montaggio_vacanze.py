@@ -410,6 +410,28 @@ def apply_time_corrections(entries: Sequence[Any], offsets: Optional[Mapping[str
     return n
 
 
+ALIGNED_TS_SOURCES = ("twin", "reanchored")  # orario dei metadati sbagliato, corretto dall'analisi
+
+
+def keep_aligned_times(data: Mapping[str, Any]) -> int:
+    """Manifest salvati prima della 5.14: per gli orari corretti dall'analisi timestamp_orig era ancora quello sbagliato dei
+    metadati, e il render lo rimetteva. Qui diventa l'orario corretto, al netto della correzione del dispositivo."""
+    n = 0
+    offs = data.get("time_offsets") or {}
+    for d in data.get("entries") or []:
+        if not isinstance(d, dict) or d.get("timestamp_source") not in ALIGNED_TS_SOURCES or d.get("timestamp_manual"):
+            continue
+        ts = iso_to_dt(d.get("timestamp"))
+        if ts is None or not d.get("timestamp_orig"):
+            continue
+        orig = dt_to_iso(ts - _dt.timedelta(seconds=parse_time_offset(offs.get(time_device_key(
+            argparse.Namespace(device=d.get("device"))), 0.0))))
+        if orig != d["timestamp_orig"]:
+            d["timestamp_orig"] = orig
+            n += 1
+    return n
+
+
 def load_time_corrections(manifest_path: Optional[Path]) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """Dal manifest precedente: (time_offsets per dispositivo, {path: timestamp_manual})."""
     if not manifest_path or not Path(manifest_path).exists():
@@ -692,7 +714,11 @@ def _is_under(p: Path, base: Path) -> bool:
 
 def read_manifest_json(path: Path, localize: bool = True) -> Dict[str, Any]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    return localize_manifest_dict(data) if localize and isinstance(data, dict) else data
+    if isinstance(data, dict):
+        keep_aligned_times(data)
+        if localize:
+            localize_manifest_dict(data)
+    return data
 
 
 def write_manifest_json(path: Path, data: Dict[str, Any], backup: bool = True) -> None:
@@ -1201,6 +1227,15 @@ class TimelineEntry:
 
     def set_dt(self, d: Optional[_dt.datetime]) -> None:
         self.timestamp = dt_to_iso(d)
+
+    def align_dt(self, d: _dt.datetime, source: str) -> None:
+        """Corregge un orario sbagliato nei metadati: la correzione deve restare quando gli orari si ricalcolano da
+        timestamp_orig (render, modifica degli orari nella web app), quindi si sposta anche quello."""
+        base, shown = iso_to_dt(self.timestamp_orig), self.dt
+        if base is not None:
+            self.timestamp_orig = dt_to_iso(d - (shown - base if shown is not None else _dt.timedelta(0)))
+        self.set_dt(d)
+        self.timestamp_source = source
 
     @property
     def has_gps(self) -> bool:
@@ -1983,8 +2018,7 @@ def validate_and_fix_spatiotemporal_coherency(entries: List[TimelineEntry], fix:
             if delta > twin_tol_s:
                 msg = f"Orario allineato al gemello {Path(ref.path).name} (scarto {delta / 60:.0f} min)"
                 if fix:
-                    v.set_dt(ref.dt)
-                    v.timestamp_source = "twin"
+                    v.align_dt(ref.dt, "twin")
                     if not v.has_gps and ref.has_gps:
                         v.lat, v.lon = ref.lat, ref.lon
                         v.gps_accuracy_m = ref.gps_accuracy_m
@@ -2022,8 +2056,7 @@ def validate_and_fix_spatiotemporal_coherency(entries: List[TimelineEntry], fix:
         med = _dt.datetime.fromtimestamp(float(np.median(ts)))
         old = b.dt
         if fix:
-            b.set_dt(med)
-            b.timestamp_source = "reanchored"
+            b.align_dt(med, "reanchored")
             b.add_note(f"Orario corretto ({what}): {old:%d/%m %H:%M} → {med:%d/%m %H:%M}")
             LOG.info("Anomalia %s su %s: %s -> %s", what, Path(b.path).name, old, med)
         else:
@@ -5303,7 +5336,7 @@ def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.Argu
         d = {**e.to_dict(), "timestamp_orig": None, "timestamp_manual": None}
         if e.location_source == "gemello":
             d.update(lat=None, lon=None, gps_accuracy_m=None)
-        if e.timestamp_source in ("twin", "reanchored"):  # l'allineamento lo rifara' l'analisi completa
+        if e.timestamp_source in ALIGNED_TS_SOURCES:  # l'allineamento lo rifara' l'analisi completa
             d["timestamp_source"] = "creation_time" if e.kind == "video" else "exif"
         d["location_source"] = ""
         cache.put(p, f"{params}|{e.kind}", {**d, "tilt_algo": TILT_ALGO_VERSION} if e.kind == "photo" else d)
@@ -5317,8 +5350,7 @@ def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.Argu
             remember(p, fresh[p])
         moved, reset = _apply_new_content(e, fresh[p])
         set_name(e, p)
-        if e.timestamp_source not in ("twin", "reanchored"):
-            apply_time_corrections([e], offsets)
+        apply_time_corrections([e], offsets)
         result["reset"] += reset
         if moved:
             locate.append(e)

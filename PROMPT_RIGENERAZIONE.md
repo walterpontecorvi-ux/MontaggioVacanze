@@ -118,6 +118,9 @@ max_kmh=900, name_match="strict")`:
    Con `--no-fix-anomalies` solo nota "⚠ Possibile ..." e warning nel log. Senza cluster compatibile non si cambia nulla.
 3. Gli elementi con `timestamp_manual` (orario impostato dall'utente) non vengono mai toccati da 1 e 2.
 
+**Orari corretti dall'analisi (gemelli e teletrasporti, v5.14)**: `align_dt` sposta anche `timestamp_orig`, altrimenti ogni
+ricalcolo da `timestamp_orig` (render, web app) rimetterebbe l'orario sbagliato; `keep_aligned_times` sistema i manifest vecchi in lettura.
+
 **Correzioni d'orario dell'utente (fotocamera con orologio sbagliato), non distruttive.** `timestamp_orig` conserva
 l'orario dei metadati; `timestamp = timestamp_manual` se presente, altrimenti `timestamp_orig + time_offsets[device]`
 (chiave = `device` o "Dispositivo sconosciuto"). `parse_time_offset` accetta secondi, `+1h`, `-2h30m`, `+0:42`
