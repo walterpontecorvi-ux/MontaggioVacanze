@@ -215,6 +215,8 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
   nitidezza, volti) salvo `--no-highlights`; `video_start`/`video_end` nel manifest.
 - Audio originale del video mixato con **ducking** della musica (`--duck-level` 0.3, `--video-audio-volume`,
   `--no-video-audio`).
+- (v5.14) `rotate_deg` vale anche per i video: `transpose`/`hflip,vflip` dopo il filtro SAR (`ROTATE_FILTERS`), con
+  dimensioni, orientamento e volto ruotati prima di calcolare crop e layout.
 
 ### 4.8 Montaggio
 - Slide iniziale con titolo e sottotitolo automatico dal periodo ("luglio 2026", "luglio - agosto 2026",
@@ -265,7 +267,7 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
 --no-map  --map-min-items 3  --map-min-km 30          --vertical-bg dark|blur|black   --vertical-crop 0.12
 --no-chapters  --no-trim-silence  --no-beat-sync      --no-video-audio  --video-audio-volume 1.0  --duck-level 0.3
 --format 1080p|2k|4k|youtube  --resolution 1920x1080  --fps 30  --cpu  --preset medium  --preview  --preview-res 360|720
---dry-run  --export-manifest JSON  --from-manifest JSON  --debug  --log-file [PERCORSO]  --version
+--dry-run  --export-manifest JSON  --from-manifest JSON  --refresh-manifest JSON  --debug  --log-file [PERCORSO]  --version
 ```
 Flussi:
 - tutto automatico: `--media-dir ... --music-dir ... -o out.mp4 --title "..."`;
@@ -273,6 +275,14 @@ Flussi:
 - render da manifest: `--from-manifest progetto.json [--preview]`. Le opzioni salvate nel manifest si applicano solo
   dove l'utente non ha passato un valore esplicito da CLI.
 - Se si ri-analizza su un manifest esistente, le modifiche manuali vanno conservate (`merge_user_edits`).
+- aggiornamento della lista (v5.14): `--refresh-manifest progetto.json` (`refresh_manifest`). Ogni elemento ha la firma
+  `file_size`/`file_mtime`; se manca si usa la cache dell'analisi o uno sguardo veloce (metadati + un fotogramma, dhash).
+  Ordine: stesso percorso uguale / modificato, stessa firma sotto un altro nome (anche nomi scambiati), stesso contenuto,
+  nome imparentato + stesso scatto. Si analizzano solo file modificati e nuovi. Data, GPS e dispositivo persi si riprendono
+  dall'elemento precedente (e vanno in cache per la ri-analisi). Se l'immagine è girata si azzerano rotazione, ritaglio e
+  raddrizzamento manuali. Nessun ricalcolo di selezione, durate e mappe; oltre metà dei file mancanti = errore senza
+  modifiche. Alla fine stampa `[REFRESH] {"renamed":..,"changed":..,"added":..,"removed":..,"reset":..}`.
+  Test in `tests/test_user_refresh.py`.
 
 ## 5. Formato del manifest (JSON, UTF-8, `ensure_ascii=False`, indent 1)
 
@@ -349,7 +359,7 @@ API (JSON `{"ok": ..., "error": ...}`; errori 400/404/500 con messaggio in itali
 | POST | `/api/open-project` | `{path}` di un .json progetto ovunque: la cartella progetti diventa la sua |
 | GET/POST | `/api/manifest?name=` | legge / salva un progetto (salvataggio con backup `.bak`) |
 | POST | `/api/new-project` | crea il progetto (nome, media_dir, music_dir, output, titolo, opzioni) e avvia l'analisi |
-| POST | `/api/run` | `mode` = `analyze` (ri-analisi conservando le modifiche), `preview` (720p, file `*_preview.mp4`), `preview360`, `render` (formato scelto nel progetto, con `output` facoltativo; crea la cartella padre) |
+| POST | `/api/run` | `mode` = `analyze` (ri-analisi conservando le modifiche), `refresh` (aggiorna la lista; il riepilogo è in `result` di `/api/job`), `preview` (720p, file `*_preview.mp4`), `preview360`, `render` (formato scelto nel progetto, con `output` facoltativo; crea la cartella padre) |
 | GET | `/api/job?since=N` | stato del job: status idle/running/done/error/cancelled, progress, stage, ETA, righe di log nuove, output, output_exists |
 | POST | `/api/cancel` | annulla il job (kill del gruppo di processi; su Windows CTRL_BREAK) |
 | GET | `/api/browse?kind=media|music|output&path=` | browser delle cartelle del server con scorciatoie (Home, Progetto, Scrivania, Scaricati, Video, Immagini, /mnt, /media, lettere di unità su Windows, /Volumes su macOS) e conteggio rapido media/mp3/mp4 con limite di tempo |
@@ -370,7 +380,8 @@ Interfaccia (tutto in italiano):
   **Escludi RAW** (spuntata) -> opzioni `recursive`/`include_raw`; nel browser i conteggi «Qui / nelle N sottocartelle /
   RAW» e «Verranno letti ...» (`quick_counts` restituisce media_here, media_sub, raw_here, raw_sub, subdirs).
 - **＋ Nuovo Progetto** (campo Cartella progetto, cartella media obbligatoria, analisi automatica) e **🔄 Ri-analizza**
-  (le modifiche manuali restano).
+  (le modifiche manuali restano). **📋 Aggiorna lista** accanto alla cartella media (v5.14): job `refresh`, avviso con il riepilogo.
+- (v5.14) Lightbox dei video: **↺/↻ Ruota**; il riquadro è girato via CSS e riproduci/pausa e posizione stanno nel pannello.
 - Campi Media, MP3 e Output con il browser delle cartelle. Badge live sull'output (`✓ Nuovo file` / `⚠ Esiste già`),
   **▶ Apri MP4**, conferma prima di sovrascrivere (`Sovrascrivi` / `Usa _v2.mp4` / `Annulla`).
 - Durata MP3 live e pulsante **⏱ Adatta foto MP3 (3-5s)** che distribuisce le durate delle foto per coprire la musica.

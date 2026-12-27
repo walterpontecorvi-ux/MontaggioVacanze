@@ -258,6 +258,7 @@ class JobManager:
         self.stage = ""
         self.eta = ""
         self.output = ""
+        self.result: Dict[str, int] = {}  # riepilogo di "Aggiorna lista"
         self.returncode: Optional[int] = None
         self.started = 0.0
         self.ended = 0.0
@@ -265,7 +266,7 @@ class JobManager:
     def snapshot(self, since: int = 0) -> Dict[str, Any]:
         with self.lock:
             return {"mode": self.mode, "name": self.name, "status": self.status, "progress": round(self.progress, 1),
-                    "stage": self.stage, "eta": self.eta, "output": self.output, "returncode": self.returncode,
+                    "stage": self.stage, "eta": self.eta, "output": self.output, "returncode": self.returncode, "result": self.result,
                     "lines": self.lines[since:], "next": len(self.lines),
                     "elapsed": round((self.ended or time.time()) - self.started, 1) if self.started else 0,
                     "output_exists": bool(self.output) and Path(self.output).exists()}
@@ -300,6 +301,10 @@ class JobManager:
                 m = re.match(r"\[OUTPUT\]\s+(.+)$", line)
                 if m:
                     self.output = m.group(1).strip()
+                m = re.match(r"\[REFRESH\]\s+(\{.*\})$", line)
+                if m:
+                    self.result = json.loads(m.group(1))
+                    continue
                 self.lines.append(line)
                 if len(self.lines) > 5000:
                     self.lines = self.lines[-4000:]
@@ -402,7 +407,7 @@ def count_in_video(ents: List[Dict[str, Any]], flt: Optional[Dict[str, Any]]) ->
 class ThumbService:
     def __init__(self):
         THUMB_DIR.mkdir(parents=True, exist_ok=True)
-        self.mem: "OrderedDict[Tuple[str, int], np.ndarray]" = OrderedDict()
+        self.mem: "OrderedDict[Tuple[str, int, float], np.ndarray]" = OrderedDict()
         self.lock = threading.Lock()
 
     def _key(self, path: Path, size: int, extra: str = "") -> Path:
@@ -411,7 +416,7 @@ class ThumbService:
         return THUMB_DIR / f"{h}.jpg"
 
     def base_image(self, path: Path, size: int) -> np.ndarray:
-        key = (str(path), size)
+        key = (str(path), size, path.stat().st_mtime)  # un file modificato fuori dal programma va riletto
         with self.lock:
             if key in self.mem:
                 self.mem.move_to_end(key)
@@ -444,11 +449,13 @@ class ThumbService:
         out, _fc, _fb = mv.apply_photo_edits_and_enhance(img, edits, None, None, is_v1=bool(edits.get("is_v1")))
         return self.encode_jpeg(out, 88)
 
-    def video(self, path: Path, size: int, t: float = 0.5) -> bytes:
-        cache = self._key(path, size, f"video{t:.1f}")
+    def video(self, path: Path, size: int, t: float = 0.5, rotate: int = 0) -> bytes:
+        cache = self._key(path, size, f"video{t:.1f}" + (f"r{rotate}" if rotate else ""))
         if cache.exists():
             return cache.read_bytes()
         vf = f"{mv.SAR_FILTER},scale='if(gt(iw,ih),{size},-2)':'if(gt(iw,ih),-2,{size})'"
+        if rotate:
+            vf += "," + mv.ROTATE_FILTERS[rotate]
         data = b""
         for tt in (t, 0.0):
             res = mv.run_ffmpeg(["-loglevel", "error", "-ss", f"{tt:.2f}", "-i", str(path), "-frames:v", "1", "-vf", vf,
@@ -831,6 +838,9 @@ class ManifestHandler(BaseHTTPRequestHandler):
             cmd += cli_flags_from_options(data.get("options") or {})
             cmd += ["--dry-run", "--export-manifest", str(p)]
             out_file = ""
+        elif mode == "refresh":
+            cmd += ["--refresh-manifest", str(p)]
+            out_file = ""
         elif mode in ("preview", "preview360"):
             o = Path(out)
             out_file = str(o.with_name(o.stem + "_preview.mp4"))
@@ -853,7 +863,7 @@ class ManifestHandler(BaseHTTPRequestHandler):
             raise ValueError("Progetto non trovato")
         data = mv.read_manifest_json(p)
         mode = body.get("mode", "")
-        if mode == "analyze" and not data.get("media_dir"):
+        if mode in ("analyze", "refresh") and not data.get("media_dir"):
             raise ValueError("Il progetto non ha una cartella media")
         out = self._start_job(mode, p, data, body.get("output") or None)
         self._json({"ok": True, "output": out})
@@ -980,7 +990,8 @@ class ManifestHandler(BaseHTTPRequestHandler):
         ext = p.suffix.lower()
         if ext in mv.VIDEO_EXTS:
             t = float(q.get("t", ["0.5"])[0] or 0.5)
-            data = self.thumbs.video(p, size, t)
+            rot = int((parse_edits(q) or {}).get("rotate_deg") or 0)
+            data = self.thumbs.video(p, size, t, rot if rot in mv.ROTATE_FILTERS else 0)
         elif ext in mv.PHOTO_EXTS or ext in mv.RAW_EXTS:
             data = self.thumbs.photo(p, size, parse_edits(q))
         else:
@@ -1211,6 +1222,8 @@ main{padding:14px 16px 160px}
 #lightbox .box{max-width:1280px;display:flex;gap:14px;flex-wrap:wrap}
 #lb-view{flex:1 1 640px;min-width:300px;display:flex;align-items:center;justify-content:center;background:#0b0c0f;border-radius:10px;min-height:50vh;position:relative}
 #lb-view img,#lb-view video{max-width:100%;max-height:78vh;display:block}
+.vrot{position:relative;overflow:hidden}
+#lb-view .vrot video{position:absolute;left:50%;top:50%;max-width:none;max-height:none}
 #lb-side{flex:0 0 300px;display:flex;flex-direction:column;gap:8px}
 .sl{display:flex;flex-direction:column;gap:2px}
 .sl .h{display:flex;justify-content:space-between;font-size:13px}
@@ -1278,7 +1291,7 @@ main{padding:14px 16px 160px}
   </div>
   <div id="proj" style="display:none">
     <div class="panel">
-      <div class="row"><label class="l">📁 Media</label><input type="text" id="f-media" class="grow" readonly><span id="f-mwarn" class="badge warn" style="display:none" title="Scegli con Sfoglia… dove si trova questa cartella su questo PC, oppure configura le Radici media"></span><button onclick="browse('media','f-media')">Sfoglia…</button>
+      <div class="row"><label class="l">📁 Media</label><input type="text" id="f-media" class="grow" readonly><span id="f-mwarn" class="badge warn" style="display:none" title="Scegli con Sfoglia… dove si trova questa cartella su questo PC, oppure configura le Radici media"></span><button onclick="browse('media','f-media')">Sfoglia…</button><button id="btn-refresh" title="Dopo aver rinominato, ruotato, aggiunto o tolto file: aggiorna l'elenco in pochi secondi, senza rianalizzare tutto e senza toccare le tue scelte">📋 Aggiorna lista</button>
         <label class="chk" title="Legge foto e video anche dentro le sottocartelle"><input type="checkbox" id="f-rec" checked>Includi sottocartelle</label>
         <label class="chk" title="Non caricare le foto RAW (CR2, NEF, ARW, DNG…): di solito c'è già il JPEG"><input type="checkbox" id="f-noraw" checked>Escludi RAW</label></div>
       <div class="row"><label class="l">🎵 MP3</label><input type="text" id="f-music" class="grow"><button onclick="browse('mp3','f-music')">Sfoglia…</button>
@@ -1448,6 +1461,11 @@ main{padding:14px 16px 160px}
       </details>
       <div class="row"><input type="text" id="mp-title" placeholder="Didascalia (vuoto = automatica)" class="grow"></div>
       <div class="row"><button id="mp-del">🗑 Elimina questa mappa</button></div>
+    </div>
+    <div id="lb-vedit" style="display:none">
+      <div class="row"><button id="v-rl">↺ Ruota -90°</button><button id="v-rr">↻ Ruota +90°</button></div>
+      <div class="row" id="v-bar"><button id="v-play" title="Riproduci / pausa">⏯</button><input type="range" id="v-seek" class="grow" min="0" max="1" step="0.001" value="0"></div>
+      <div class="mute" style="font-size:12px">La rotazione vale per anteprime e video finale; il file originale non viene toccato.</div>
     </div>
     <div id="lb-edit">
      <div id="crop-bar">
@@ -1680,7 +1698,7 @@ function editQuery(e,orig){
   EDIT_KEYS.forEach(k=>p.set(k,k==="adj_auto"?String(e.adj_auto):String(e[k]??0)));p.set("is_v1",e.is_v1?"1":"0");
   if(hasCrop(e))p.set("crop_rect",e.crop_rect.join(","));return "&"+p.toString();
 }
-const thumbUrl=(e,size,orig)=>"/api/thumb?path="+encodeURIComponent(e.path)+"&size="+size+(e.kind==="photo"?editQuery(e,orig):"&t="+((+e.video_start||0)+0.5).toFixed(1));
+const thumbUrl=(e,size,orig)=>"/api/thumb?path="+encodeURIComponent(e.path)+"&size="+size+(e.file_mtime?"&v="+e.file_mtime:"")+(e.kind==="photo"?editQuery(e,orig):"&t="+((+e.video_start||0)+0.5).toFixed(1)+(+e.rotate_deg?"&rotate_deg="+e.rotate_deg:""));
 function noteHtml(e){
   const parts=[];if(e.note)parts.push(e.note);if(e.ai_note&&!(e.note||"").includes(e.ai_note))parts.push(e.ai_note);
   const forced=(e.note||"").startsWith("✓ Forzata");const why=e.include?filterReason(e):"";
@@ -1689,7 +1707,7 @@ function noteHtml(e){
 function cardHtml(e,i){
   const tags=[];if(e.kind==="video")tags.push(`🎬 ${(+e.duration||0).toFixed(1)}s`);if(e.kind==="map")tags.push(e.map_manual?T("🗺 mappa (tua)"):T("🗺 mappa"));
   if(e.smile_score>=0.5)tags.push(`😊 ${e.smile_score.toFixed(2)}`);if(e.animal_prob>=0.4)tags.push(`🐾 ${e.animal_prob.toFixed(2)}`);
-  if(e.face_count)tags.push(`👤${e.face_count}`);if(e.is_v1)tags.push("v1");if(isEdited(e)&&e.kind==="photo")tags.push("✎");
+  if(e.face_count)tags.push(`👤${e.face_count}`);if(e.is_v1)tags.push("v1");if(isEdited(e)&&e.kind==="photo")tags.push("✎");if(e.kind==="video"&&+e.rotate_deg)tags.push(`↻ ${e.rotate_deg}°`);
   const why=filterReason(e);
   const bar=why&&e.include?`<div class="bar flt" title="${T`Fuori filtro: ${esc(TD(why))}`}">⛔ ${T("FUORI FILTRO")} <button data-act="toggle" title="${T("Mettilo nel video anche se il filtro lo esclude")}">${T("+ Forza")}</button></div>`
     :e.include?`<div class="bar in">${T("✓ NEL VIDEO")}${e.filter_override&&filterActive(S.data.media_filter)?T(" (forzata)"):""} <button data-act="toggle">${T("Escludi")}</button></div>`:`<div class="bar out">${T("✕ ESCLUSA")} <button data-act="toggle">${T("+ Forza nel video")}</button></div>`;
@@ -1815,13 +1833,30 @@ const curLB=()=>S.lb.list[S.lb.idx];
 function openLB(e){S.lb.list=visible();S.lb.idx=S.lb.list.indexOf(e);if(S.lb.idx<0){S.lb.list=[e];S.lb.idx=0;}openModal("lightbox");showLB();}
 function closeLB(){endCrop(false);closeModal("lightbox");const v=$("#lb-view video");if(v)v.pause();render();}
 function showLB(){
-  endCrop(false);const e=curLB();if(!e)return;const view=$("#lb-view");view.querySelectorAll("img,video,.mapth").forEach(n=>n.remove());
+  endCrop(false);const e=curLB();if(!e)return;const view=$("#lb-view");view.querySelectorAll("img,video,.mapth,.vrot").forEach(n=>n.remove());
   if(e.kind==="photo"){const img=document.createElement("img");img.id="lb-img";img.src=thumbUrl(e,1600);img.onload=()=>$("#lb-spin").style.display="none";view.prepend(img);$("#lb-spin").style.display="block";}
-  else if(e.kind==="video"){const v=document.createElement("video");v.controls=true;v.autoplay=true;v.src="/api/video?path="+encodeURIComponent(e.path)+"#t="+(+e.video_start||0);view.prepend(v);}
+  else if(e.kind==="video"){const v=document.createElement("video");v.controls=true;v.autoplay=true;v.src="/api/video?path="+encodeURIComponent(e.path)+(e.file_mtime?"&v="+e.file_mtime:"")+"#t="+(+e.video_start||0);
+    v.addEventListener("loadedmetadata",layoutVideo);v.addEventListener("timeupdate",()=>{if(v.duration)$("#v-seek").value=v.currentTime/v.duration;});
+    const box=document.createElement("div");box.append(v);view.prepend(box);layoutVideo();}
   else{const d=document.createElement("div");d.className="mapth";d.style.minHeight="50vh";d.innerHTML=`<div style="font-size:48px">🗺</div><div>${esc(e.location_name)}</div><div>${Math.round(e.distance_km||0).toLocaleString(LOCALE)} km</div>`;view.prepend(d);showMapPreview(e);}
   $("#lb-map").style.display=e.kind==="map"?"flex":"none";if(e.kind==="map")syncMapPanel(e);
-  $("#lb-edit").style.display=e.kind==="photo"?"block":"none";$("#lb-time").style.display=e.kind==="map"?"none":"flex";syncLB();
+  $("#lb-edit").style.display=e.kind==="photo"?"block":"none";$("#lb-vedit").style.display=e.kind==="video"?"block":"none";$("#lb-time").style.display=e.kind==="map"?"none":"flex";syncLB();
 }
+// video ruotato: il browser gira il riquadro, quindi i comandi del lettore (che girerebbero con lui) vanno nel pannello a lato
+function layoutVideo(){
+  const e=curLB(),v=$("#lb-view video");if(!e||!v)return;const box=v.parentElement,rot=+e.rotate_deg||0;
+  v.controls=!rot;$("#v-bar").style.display=rot?"flex":"none";box.className=rot?"vrot":"";
+  if(!rot||!v.videoWidth){box.style.cssText=v.style.cssText="";return;}
+  const side=rot%180!==0,w=side?v.videoHeight:v.videoWidth,h=side?v.videoWidth:v.videoHeight;
+  const k=Math.min(1,$("#lb-view").clientWidth/w,innerHeight*0.78/h);
+  box.style.width=w*k+"px";box.style.height=h*k+"px";
+  v.style.width=v.videoWidth*k+"px";v.style.height=v.videoHeight*k+"px";v.style.transform=`translate(-50%,-50%) rotate(${rot}deg)`;
+}
+window.addEventListener("resize",layoutVideo);
+function rotateVideo(d){const e=curLB();if(!e||e.kind!=="video")return;e.rotate_deg=((+e.rotate_deg||0)+d)%360;addEdit(e,"rotate_deg");layoutVideo();markDirty();}
+$("#v-rl").onclick=()=>rotateVideo(270);$("#v-rr").onclick=()=>rotateVideo(90);
+$("#v-play").onclick=()=>{const v=$("#lb-view video");if(v)v.paused?v.play():v.pause();};
+$("#v-seek").oninput=ev=>{const v=$("#lb-view video");if(v&&v.duration)v.currentTime=ev.target.value*v.duration;};
 function syncLB(){
   const e=curLB();if(!e)return;syncFilterCache();$("#lb-name").textContent=(e.rel_path||e.location_name)+`  (${S.lb.idx+1}/${S.lb.list.length})`;
   const why=filterReason(e);
@@ -2123,7 +2158,7 @@ function mediaCountText(c,rec,noraw){
   return t;
 }
 function syncMediaOpt(){if(!S.data)return;S.data.options=S.data.options||{};S.data.options.recursive=$("#f-rec").checked;S.data.options.include_raw=!$("#f-noraw").checked;
-  markDirty();toast(T("Opzioni media cambiate: usa 🔄 Ri-analizza per rileggere la cartella"));}
+  markDirty();toast(T("Opzioni media cambiate: usa 📋 Aggiorna lista per rileggere la cartella"));}
 $("#f-rec").addEventListener("change",syncMediaOpt);$("#f-noraw").addEventListener("change",syncMediaOpt);
 async function countNewMedia(){const d=$("#n-media").value.trim();if(!d){$("#n-mcount").textContent="";return;}
   try{const j=await api("/api/browse?kind=media&path="+encodeURIComponent(d));$("#n-mcount").textContent=mediaCountText(j.counts,$("#n-rec").checked,$("#n-noraw").checked);}catch(e){$("#n-mcount").textContent="";}}
@@ -2209,6 +2244,12 @@ async function createProject(){
 
 // ---------- runner ----------
 $("#btn-reanalyze").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"analyze"});S.pendingOpen=S.name;startPolling(T("Ri-analisi"));}catch(e){toast(e.message);}};
+$("#btn-refresh").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"refresh"});S.pendingOpen=S.name;startPolling(T("Aggiornamento lista"));}catch(e){toast(e.message);}};
+function refreshSummary(r){
+  const p=[];if(r.renamed)p.push(T`rinominati: ${r.renamed}`);if(r.changed)p.push(T`modificati: ${r.changed}`);if(r.added)p.push(T`nuovi: ${r.added}`);if(r.removed)p.push(T`tolti: ${r.removed}`);
+  if(!p.length)return T("Lista già aggiornata: nessun file cambiato");
+  return T("Lista aggiornata: ")+p.join(", ")+(r.reset?T`. Rotazione o ritaglio azzerati su ${r.reset} file già ruotati fuori dal programma`:"")+(r.added||r.removed?T(". Premi «⏱ Adatta foto MP3» per ricalcolare le durate"):"");
+}
 $("#btn-render").onclick=async()=>{
   if(!S.name)return;const mode=PREVIEW_MODE[$("#f-format").value],title=renderTitle();await save();
   if(mode){try{await post("/api/run",{name:S.name,mode});startPolling(title);}catch(e){toast(e.message);}return;}
@@ -2221,16 +2262,17 @@ $("#btn-render").onclick=async()=>{
 function startPolling(title){
   $("#jobpanel").style.display="block";$("#jobtitle").textContent=title;$("#joblog").textContent="";$("#player").style.display="none";S.job.since=0;
   $("#btn-cancel").style.display="";clearInterval(S.job.poll);S.job.poll=setInterval(pollJob,700);pollJob();
-  ["btn-reanalyze","btn-render"].forEach(id=>$("#"+id).disabled=true);
+  ["btn-refresh","btn-reanalyze","btn-render"].forEach(id=>$("#"+id).disabled=true);
 }
 async function pollJob(){
   let j;try{j=await api("/api/job?since="+S.job.since);}catch(e){return;}
   S.job.since=j.next;const log=$("#joblog");if(j.lines.length){log.textContent+=j.lines.join("\n")+"\n";log.scrollTop=log.scrollHeight;}
   $("#jobbar").style.width=j.progress+"%";$("#jobpct").textContent=j.progress.toFixed(0)+"%";$("#jobstage").textContent=TD(j.stage);$("#jobeta").textContent=j.eta?"ETA "+j.eta:"";
   if(j.status!=="running"){
-    clearInterval(S.job.poll);$("#btn-cancel").style.display="none";["btn-reanalyze","btn-render"].forEach(id=>$("#"+id).disabled=false);
+    clearInterval(S.job.poll);$("#btn-cancel").style.display="none";["btn-refresh","btn-reanalyze","btn-render"].forEach(id=>$("#"+id).disabled=false);
     if(j.status==="done"){$("#jobtitle").textContent+=" ✓";if(j.output&&j.output_exists){showVideo(j.output);checkOutput();}
-      if(j.mode==="analyze"){const n=S.pendingOpen||S.name;S.dirty=false;await loadList(n);toast(T("Analisi completata"));}}
+      if(j.mode==="analyze"){const n=S.pendingOpen||S.name;S.dirty=false;await loadList(n);toast(T("Analisi completata"));}
+      if(j.mode==="refresh"){const n=S.pendingOpen||S.name;S.dirty=false;await loadList(n);toast(refreshSummary(j.result||{}),7000);}}
     else if(j.status==="error"){$("#jobtitle").textContent+=T(" ✕ errore");log.style.display="block";}
     else if(j.status==="cancelled"){$("#jobtitle").textContent+=T(" ■ annullato");}
   }
