@@ -134,7 +134,16 @@ Tutte le opzioni: `python montaggio_vacanze.py --help`.
 - **📁＋ Nuova cartella** (v5.8): nel selettore delle cartelle si può creare una cartella nuova dentro quella aperta.
 - **Cartella media** (v5.6): nel browser, in Nuovo Progetto e nel pannello del progetto ci sono le caselle **Includi
   sottocartelle** e **Escludi RAW** (entrambe spuntate di default); il browser mostra quanti file ci sono nella cartella, nelle
-  sottocartelle e quanti RAW, e quanti ne verranno letti. Se le cambi su un progetto esistente usa **🔄 Ri-analizza**.
+  sottocartelle e quanti RAW, e quanti ne verranno letti. Se le cambi su un progetto esistente usa **📋 Aggiorna lista**.
+- **📋 Aggiorna lista** (v5.14, accanto alla cartella media): da usare dopo aver rinominato, spostato, ruotato, aggiunto o
+  tolto file fuori dal programma. I file rinominati vengono riconosciuti e tengono analisi e modifiche; quelli modificati
+  (per esempio ruotati con ffmpeg) sono gli unici a essere riletti, tenendo selezione, note, luogo e orario anche se ffmpeg
+  ha perso data e GPS; i nuovi vengono analizzati e messi al loro posto, quelli eliminati tolti. Selezione, durate, ordine e
+  mappe del resto non cambiano (**🔄 Ri-analizza** invece le ricalcola). Se accanto a un video c'è una sua copia
+  (`VID_1.mp4` e `VID_1_ruotato.mp4`), la copia entra in lista esclusa. Se manca più di metà dei file (disco non montato)
+  la lista non viene toccata. Da riga di comando: `python montaggio_vacanze.py --refresh-manifest progetto.json`.
+- **Rotazione dei video** (v5.14): aprendo un video, **↺ Ruota -90°** / **↻ Ruota +90°** lo girano nella miniatura, nelle
+  anteprime e nel video finale (`rotate_deg` nel manifest); il file originale non viene toccato, quindi ffmpeg non serve più.
 - **＋ Nuovo Progetto** chiede la cartella del progetto e la cartella media (con analisi automatica); **🔄 Ri-analizza**
   conserva le modifiche manuali. La cartella media di un progetto aperto si cambia con **Sfoglia…** accanto a 📁 Media.
 - Browser delle cartelle del server per Media, MP3 e Output, con scorciatoie e conteggio media/mp3/mp4.

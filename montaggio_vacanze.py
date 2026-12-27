@@ -86,7 +86,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.13.0"
+APP_VERSION = "5.14.0"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -410,6 +410,28 @@ def apply_time_corrections(entries: Sequence[Any], offsets: Optional[Mapping[str
     return n
 
 
+ALIGNED_TS_SOURCES = ("twin", "reanchored")  # orario dei metadati sbagliato, corretto dall'analisi
+
+
+def keep_aligned_times(data: Mapping[str, Any]) -> int:
+    """Manifest salvati prima della 5.14: per gli orari corretti dall'analisi timestamp_orig era ancora quello sbagliato dei
+    metadati, e il render lo rimetteva. Qui diventa l'orario corretto, al netto della correzione del dispositivo."""
+    n = 0
+    offs = data.get("time_offsets") or {}
+    for d in data.get("entries") or []:
+        if not isinstance(d, dict) or d.get("timestamp_source") not in ALIGNED_TS_SOURCES or d.get("timestamp_manual"):
+            continue
+        ts = iso_to_dt(d.get("timestamp"))
+        if ts is None or not d.get("timestamp_orig"):
+            continue
+        orig = dt_to_iso(ts - _dt.timedelta(seconds=parse_time_offset(offs.get(time_device_key(
+            argparse.Namespace(device=d.get("device"))), 0.0))))
+        if orig != d["timestamp_orig"]:
+            d["timestamp_orig"] = orig
+            n += 1
+    return n
+
+
 def load_time_corrections(manifest_path: Optional[Path]) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """Dal manifest precedente: (time_offsets per dispositivo, {path: timestamp_manual})."""
     if not manifest_path or not Path(manifest_path).exists():
@@ -692,7 +714,11 @@ def _is_under(p: Path, base: Path) -> bool:
 
 def read_manifest_json(path: Path, localize: bool = True) -> Dict[str, Any]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    return localize_manifest_dict(data) if localize and isinstance(data, dict) else data
+    if isinstance(data, dict):
+        keep_aligned_times(data)
+        if localize:
+            localize_manifest_dict(data)
+    return data
 
 
 def write_manifest_json(path: Path, data: Dict[str, Any], backup: bool = True) -> None:
@@ -1134,6 +1160,9 @@ class TimelineEntry:
     kind: str = "photo"  # photo | video | map
     path: str = ""
     rel_path: str = ""
+    # firma del file al momento dell'analisi: "Aggiorna lista" la confronta per capire che cosa e' cambiato
+    file_size: int = 0
+    file_mtime: float = 0.0
     timestamp: Optional[str] = None  # ISO, ora locale del luogo
     timestamp_source: str = ""
     # correzioni orario non distruttive (fotocamera con orologio sbagliato)
@@ -1176,7 +1205,7 @@ class TimelineEntry:
     video_end: float = 0.0
     has_audio: bool = False
     # editor Shotwell (non distruttivo)
-    rotate_deg: int = 0
+    rotate_deg: int = 0  # rotazione oraria di 90 in 90, per foto e video
     straighten_deg: float = 0.0
     adj_auto: Optional[bool] = None
     adj_shadows: float = 0.0
@@ -1198,6 +1227,15 @@ class TimelineEntry:
 
     def set_dt(self, d: Optional[_dt.datetime]) -> None:
         self.timestamp = dt_to_iso(d)
+
+    def align_dt(self, d: _dt.datetime, source: str) -> None:
+        """Corregge un orario sbagliato nei metadati: la correzione deve restare quando gli orari si ricalcolano da
+        timestamp_orig (render, modifica degli orari nella web app), quindi si sposta anche quello."""
+        base, shown = iso_to_dt(self.timestamp_orig), self.dt
+        if base is not None:
+            self.timestamp_orig = dt_to_iso(d - (shown - base if shown is not None else _dt.timedelta(0)))
+        self.set_dt(d)
+        self.timestamp_source = source
 
     @property
     def has_gps(self) -> bool:
@@ -1980,8 +2018,7 @@ def validate_and_fix_spatiotemporal_coherency(entries: List[TimelineEntry], fix:
             if delta > twin_tol_s:
                 msg = f"Orario allineato al gemello {Path(ref.path).name} (scarto {delta / 60:.0f} min)"
                 if fix:
-                    v.set_dt(ref.dt)
-                    v.timestamp_source = "twin"
+                    v.align_dt(ref.dt, "twin")
                     if not v.has_gps and ref.has_gps:
                         v.lat, v.lon = ref.lat, ref.lon
                         v.gps_accuracy_m = ref.gps_accuracy_m
@@ -2019,8 +2056,7 @@ def validate_and_fix_spatiotemporal_coherency(entries: List[TimelineEntry], fix:
         med = _dt.datetime.fromtimestamp(float(np.median(ts)))
         old = b.dt
         if fix:
-            b.set_dt(med)
-            b.timestamp_source = "reanchored"
+            b.align_dt(med, "reanchored")
             b.add_note(f"Orario corretto ({what}): {old:%d/%m %H:%M} → {med:%d/%m %H:%M}")
             LOG.info("Anomalia %s su %s: %s -> %s", what, Path(b.path).name, old, med)
         else:
@@ -2073,6 +2109,31 @@ class ScanCache:
                 self.db.commit()
         except Exception as e:
             LOG.debug("Cache put fallita: %s", e)
+
+    def latest(self, path: str) -> Optional[Tuple[float, int, Dict[str, Any]]]:
+        """Ultima analisi salvata per quel percorso, con qualunque parametro: (mtime, size, dati). Il file puo' non esistere piu'."""
+        if self.db is None:
+            return None
+        try:
+            with self.lock:
+                row = self.db.execute("SELECT mtime, size, data FROM scan WHERE path=? ORDER BY rowid DESC LIMIT 1", (str(path),)).fetchone()
+            return (row[0], row[1], json.loads(row[2])) if row else None
+        except Exception:
+            return None
+
+    def copy_path(self, old: str, new: Path) -> None:
+        """File rinominato: le analisi gia' fatte valgono anche per il nuovo nome."""
+        if self.db is None:
+            return
+        try:
+            with self.lock:
+                rows = self.db.execute("SELECT mtime, size, params, data FROM scan WHERE path=?", (str(old),)).fetchall()
+            st = new.stat()
+            for mtime, size, params, raw in rows:
+                if size == st.st_size and abs(mtime - st.st_mtime) < 1e-3:
+                    self.put(new, params, {**json.loads(raw), **_name_fields(new)})
+        except Exception as e:
+            LOG.debug("Cache copy fallita: %s", e)
 
     def close(self) -> None:
         if self.db is not None:
@@ -3067,6 +3128,7 @@ class AIAnalyzer:
 #  Video: probe frame verticale reale, lettore FFmpeg diretto, pool LRU, audio
 # =============================================================================
 SAR_FILTER = "scale='trunc(iw*sar/2)*2':ih,setsar=1"
+ROTATE_FILTERS = {90: "transpose=1", 180: "hflip,vflip", 270: "transpose=2"}  # rotazione oraria
 
 
 def probe_video_upright_frame(path: Path | str, t: float = 0.5) -> Optional[np.ndarray]:
@@ -3093,8 +3155,9 @@ class DirectFFmpegSegmentReader:
 
     def __init__(self, path: Path | str, start: float, duration: float, fps: float,
                  src_size: Tuple[int, int], crop: Optional[Tuple[int, int, int, int]] = None,
-                 out_size: Optional[Tuple[int, int]] = None):
+                 out_size: Optional[Tuple[int, int]] = None, rotate: int = 0):
         self.path = str(path)
+        self.rotate = int(rotate or 0) % 360  # src_size e crop si riferiscono al video gia' ruotato
         self.start = max(0.0, float(start))
         self.duration = max(0.05, float(duration))
         self.fps = float(fps)
@@ -3111,6 +3174,8 @@ class DirectFFmpegSegmentReader:
     def _open(self) -> None:
         self.close()
         vf = [SAR_FILTER]
+        if self.rotate:
+            vf.append(ROTATE_FILTERS[self.rotate])
         if self.crop:
             x, y, w, h = self.crop
             vf.append(f"crop={w}:{h}:{x}:{y}")
@@ -3291,6 +3356,11 @@ def _entry_id(path: Path) -> str:
     return hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:12]
 
 
+def _name_fields(path: Path) -> Dict[str, Any]:
+    """Campi di TimelineEntry che dipendono solo dal nome del file."""
+    return {"id": _entry_id(path), "path": str(path.resolve()), "prefix": file_prefix(path), "is_v1": is_v1_name(path)}
+
+
 def analyze_photo(path: Path, media_dir: Path, ai: Optional[AIAnalyzer], straighten: bool) -> TimelineEntry:
     meta = extract_photo_metadata(path)
     ts, src = resolve_photo_timestamp(meta, path)
@@ -3449,11 +3519,14 @@ def infer_location_from_time(e: TimelineEntry, timed: Sequence[TimelineEntry], s
 
 
 def geolocate_entries(entries: List[TimelineEntry], geo: LocalItalianGeoDB, infer_same_min: float = 120.0,
-                      infer_other_min: float = 20.0) -> None:
+                      infer_other_min: float = 20.0, targets: Optional[Sequence[TimelineEntry]] = None) -> None:
+    """Assegna i luoghi. Con targets aggiorna solo quegli elementi; gli altri servono per dedurre i luoghi mancanti."""
+    todo = entries if targets is None else targets
     cache: Dict[Tuple[float, float, int], Dict[str, str]] = {}
-    gps = [e for e in entries if e.has_gps]
-    pl = ProgressLogger("Geolocalizzazione", len(gps))
-    for i, e in enumerate(gps, 1):
+    gps = [e for e in entries if e.has_gps and e.kind != "map"]
+    lookups = [e for e in todo if e.has_gps and e.kind != "map"]
+    pl = ProgressLogger("Geolocalizzazione", len(lookups))
+    for i, e in enumerate(lookups, 1):
         key = (round(e.lat, 4), round(e.lon, 4), _accuracy_bucket(e.gps_accuracy_m))
         if key not in cache:
             try:
@@ -3472,7 +3545,7 @@ def geolocate_entries(entries: List[TimelineEntry], geo: LocalItalianGeoDB, infe
     # media senza GPS: luogo dedotto dal media con GPS piu' vicino nel tempo, preferendo la stessa sorgente
     timed = sorted([e for e in gps if e.dt], key=lambda e: e.dt)
     n_inf = 0
-    for e in entries:
+    for e in todo:
         if e.has_gps or e.kind == "map" or e.dt is None or not timed:
             continue
         res = infer_location_from_time(e, timed, infer_same_min, infer_other_min)
@@ -4376,14 +4449,21 @@ class VideoSegment(Segment):
     def _layout(self) -> None:
         e, W, H = self.entry, self.W, self.H
         vw, vh = max(2, e.width), max(2, e.height)
+        vertical, face_center = e.is_vertical, e.face_center
+        if e.rotate_deg:  # rotazione scelta dall'utente
+            if e.rotate_deg in (90, 270):
+                vw, vh = vh, vw
+                vertical = vh > vw * 1.05
+            face_center, _ = transform_face_coords_for_rot(e.face_center, None, e.rotate_deg)
+        self.src = (vw, vh)
         frame_ar = W / H
         ar = vw / vh
         self.crop = None
         self.compose = False
-        if e.is_vertical or ar < frame_ar * 0.82:
+        if vertical or ar < frame_ar * 0.82:
             vc = float(np.clip(self.opts.get("vertical_crop", 0.12), 0.0, 0.4))
             ch = int(vh * (1 - vc)) // 2 * 2
-            cy_face = (e.face_center[1] if e.face_center else 0.5) * vh
+            cy_face = (face_center[1] if face_center else 0.5) * vh
             y0 = int(np.clip(cy_face - ch / 2, 0, vh - ch))
             self.crop = (0, y0, vw - vw % 2, ch)
             oh = H
@@ -4408,7 +4488,8 @@ class VideoSegment(Segment):
     def _reader(self) -> DirectFFmpegSegmentReader:
         e = self.entry
         return self.pool.get(id(self), lambda: DirectFFmpegSegmentReader(self.path, e.video_start, self.duration, self.fps,
-                                                                       (e.width, e.height), self.crop, self.out))
+                                                                       self.src, self.crop, self.out,
+                                                                       rotate=e.rotate_deg))
 
     def frame(self, t: float) -> np.ndarray:
         fr = self._reader().get_frame(t)
@@ -4851,6 +4932,52 @@ def encode_mp4(clip, out_path: Path, W: int, H: int, fps: float, total: float, a
 # =============================================================================
 #  Orchestrazione: analisi e rendering
 # =============================================================================
+def analysis_params(args: argparse.Namespace, ai: AIAnalyzer) -> str:
+    """Parametri che cambiano il risultato dell'analisi di un file (parte della chiave della cache)."""
+    return (f"v5|st={not args.no_straighten}|hl={not args.no_highlights}|max={args.max_video_dur}|"
+            f"yn={ai.faces.yunet is not None}|haar={ai.faces.haar_face is not None}|an={ai.animals.available}")
+
+
+def analyze_media_cached(kind: str, p: Path, media_dir: Path, ai: AIAnalyzer, cache: ScanCache, params: str,
+                         args: argparse.Namespace) -> TimelineEntry:
+    """Analisi di una foto o di un video, dalla cache se il file non e' cambiato."""
+    st = p.stat()
+    cached = cache.get(p, params + f"|{kind}")
+    if cached is not None:
+        e = TimelineEntry.from_dict(cached)
+        e.path, e.rel_path = str(p.resolve()), str(p.relative_to(media_dir))
+        if "device" not in cached:  # cache di versioni precedenti: aggiunge solo dispositivo e precisione GPS
+            try:
+                meta = extract_photo_metadata(p) if kind == "photo" else probe_video_metadata(p)
+                e.device, e.gps_accuracy_m = meta.get("device") or "", meta.get("gps_accuracy")
+                cache.put(p, params + f"|{kind}", e.to_dict())
+            except Exception as ex:
+                LOG.debug("metadati dispositivo non leggibili %s: %s", p, ex)
+        if kind == "photo" and e.timestamp_source == "gps":  # cache di versioni < 5.8.2: rivaluta l'orario
+            try:
+                ts, src = resolve_photo_timestamp(extract_photo_metadata(p), p)
+                if src != e.timestamp_source or dt_to_iso(ts) != e.timestamp:
+                    e.set_dt(ts)
+                    e.timestamp_source, e.timestamp_orig = src, None
+                    cache.put(p, params + "|photo", e.to_dict())
+            except Exception as ex:
+                LOG.debug("orario non rivalutabile %s: %s", p, ex)
+        if kind == "photo" and not args.no_straighten and cached.get("tilt_algo") != TILT_ALGO_VERSION:
+            try:  # cache di versioni < 5.9.4: ricalcola solo l'inclinazione, non tutta l'analisi
+                e.auto_tilt_deg = e.straighten_deg = estimate_horizon_tilt_deg(load_image_rgb(p, max_side=1280))
+                cache.put(p, params + "|photo", {**e.to_dict(), "tilt_algo": TILT_ALGO_VERSION})
+            except Exception as ex:
+                LOG.debug("inclinazione non ricalcolabile %s: %s", p, ex)
+    elif kind == "photo":
+        e = analyze_photo(p, media_dir, ai, not args.no_straighten)
+        cache.put(p, params + "|photo", {**e.to_dict(), "tilt_algo": TILT_ALGO_VERSION})
+    else:
+        e = analyze_video(p, media_dir, ai, args.max_video_dur, not args.no_highlights)
+        cache.put(p, params + "|video", e.to_dict())
+    e.file_size, e.file_mtime = st.st_size, st.st_mtime
+    return e
+
+
 def run_analysis(args: argparse.Namespace) -> Tuple[List[TimelineEntry], List[Dict[str, Any]], Optional[LocalItalianGeoDB]]:
     media_dir = Path(args.media_dir).expanduser().resolve()
     if not media_dir.is_dir():
@@ -4865,8 +4992,7 @@ def run_analysis(args: argparse.Namespace) -> Tuple[List[TimelineEntry], List[Di
              "YuNet" if ai.faces.yunet is not None else ("Haar" if ai.faces.haar_face is not None else "-"),
              ai.animals.available, cv2.__version__)
     cache = ScanCache()
-    params = (f"v5|st={not args.no_straighten}|hl={not args.no_highlights}|max={args.max_video_dur}|"
-              f"yn={ai.faces.yunet is not None}|haar={ai.faces.haar_face is not None}|an={ai.animals.available}")
+    params = analysis_params(args, ai)
     from concurrent.futures import ThreadPoolExecutor
     jobs = [("photo", p) for p in photos] + [("video", v) for v in videos]
     pl = ProgressLogger("Analisi media", len(jobs))
@@ -4875,39 +5001,7 @@ def run_analysis(args: argparse.Namespace) -> Tuple[List[TimelineEntry], List[Di
     lock = threading.Lock()
 
     def work(job: Tuple[str, Path]) -> TimelineEntry:
-        kind, p = job
-        cached = cache.get(p, params + f"|{kind}")
-        if cached is not None:
-            e = TimelineEntry.from_dict(cached)
-            e.path, e.rel_path = str(p.resolve()), str(p.relative_to(media_dir))
-            if "device" not in cached:  # cache di versioni precedenti: aggiunge solo dispositivo e precisione GPS
-                try:
-                    meta = extract_photo_metadata(p) if kind == "photo" else probe_video_metadata(p)
-                    e.device, e.gps_accuracy_m = meta.get("device") or "", meta.get("gps_accuracy")
-                    cache.put(p, params + f"|{kind}", e.to_dict())
-                except Exception as ex:
-                    LOG.debug("metadati dispositivo non leggibili %s: %s", p, ex)
-            if kind == "photo" and e.timestamp_source == "gps":  # cache di versioni < 5.8.2: rivaluta l'orario
-                try:
-                    ts, src = resolve_photo_timestamp(extract_photo_metadata(p), p)
-                    if src != e.timestamp_source or dt_to_iso(ts) != e.timestamp:
-                        e.set_dt(ts)
-                        e.timestamp_source, e.timestamp_orig = src, None
-                        cache.put(p, params + "|photo", e.to_dict())
-                except Exception as ex:
-                    LOG.debug("orario non rivalutabile %s: %s", p, ex)
-            if kind == "photo" and not args.no_straighten and cached.get("tilt_algo") != TILT_ALGO_VERSION:
-                try:  # cache di versioni < 5.9.4: ricalcola solo l'inclinazione, non tutta l'analisi
-                    e.auto_tilt_deg = e.straighten_deg = estimate_horizon_tilt_deg(load_image_rgb(p, max_side=1280))
-                    cache.put(p, params + "|photo", {**e.to_dict(), "tilt_algo": TILT_ALGO_VERSION})
-                except Exception as ex:
-                    LOG.debug("inclinazione non ricalcolabile %s: %s", p, ex)
-        elif kind == "photo":
-            e = analyze_photo(p, media_dir, ai, not args.no_straighten)
-            cache.put(p, params + "|photo", {**e.to_dict(), "tilt_algo": TILT_ALGO_VERSION})
-        else:
-            e = analyze_video(p, media_dir, ai, args.max_video_dur, not args.no_highlights)
-            cache.put(p, params + "|video", e.to_dict())
+        e = analyze_media_cached(job[0], job[1], media_dir, ai, cache, params, args)
         with lock:
             done[0] += 1
             pl.update(done[0])
@@ -4984,6 +5078,347 @@ def run_analysis(args: argparse.Namespace) -> Tuple[List[TimelineEntry], List[Di
             e.ai_note = "Selezionata dall'AI" + (": " + ", ".join(parts) if parts else f" (qualità {e.quality_score:.2f})")
     music_meta = [{k: v for k, v in t.items() if k != "samples"} for t in tracks]
     return entries, music_meta, geo
+
+
+# =============================================================================
+#  Aggiornamento della lista media senza rianalizzare tutto
+# =============================================================================
+# affidabilita' dell'orario: twin/reanchored sono correzioni gia' decise dall'analisi completa
+_TS_RANK = {"twin": 4, "reanchored": 4, "exif": 3, "gps": 3, "quicktime_creationdate": 3, "creation_time": 2, "file_mtime": 1}
+_CONTENT_FIELDS = ("width", "height", "is_vertical", "dhash", "quality_score", "sharpness", "exposure", "face_count", "smile_score",
+                   "animal_prob", "face_center", "face_box", "auto_tilt_deg", "video_duration", "has_audio", "file_size", "file_mtime")
+_UNREADABLE_NOTES = ("Errore lettura", "Video non decodificabile")
+
+
+def _quick_look(kind: str, p: Path) -> TimelineEntry:
+    """Lettura veloce (metadati e un solo fotogramma, niente AI): quanto basta per capire se il contenuto e' lo stesso."""
+    if kind == "photo":
+        meta = extract_photo_metadata(p)
+        ts, src = resolve_photo_timestamp(meta, p)
+        e = TimelineEntry(kind="photo", path=str(p), width=meta["width"], height=meta["height"], timestamp_source=src)
+        e.set_dt(ts)
+        try:
+            img = load_image_rgb(p, max_side=1280)
+            e.height, e.width = img.shape[:2] if not e.width else (e.height, e.width)
+            e.dhash = dhash_hex(img)
+        except Exception as ex:
+            LOG.debug("foto non leggibile %s: %s", p, ex)
+        return e
+    meta = probe_video_metadata(p)
+    e = TimelineEntry(kind="video", path=str(p), video_duration=round(meta["duration"], 3), timestamp_source=meta["source"])
+    e.set_dt(meta["local_dt"])
+    frame = probe_video_upright_frame(p, min(1.0, meta["duration"] / 2.0))
+    if frame is not None:
+        e.height, e.width = frame.shape[:2]
+        e.dhash = dhash_hex(frame)
+    return e
+
+
+def _shot_time_differs(a: TimelineEntry, b: TimelineEntry) -> bool:
+    """True se entrambi gli orari vengono dallo stesso tipo di metadato affidabile e sono diversi."""
+    ta, tb = iso_to_dt(a.timestamp_orig or a.timestamp), iso_to_dt(b.timestamp_orig or b.timestamp)
+    return a.timestamp_source == b.timestamp_source and a.timestamp_source in RELIABLE_TS_SOURCES and ta is not None \
+        and tb is not None and abs((ta - tb).total_seconds()) > 1
+
+
+def _same_content(a: TimelineEntry, b: TimelineEntry) -> bool:
+    """Stesse dimensioni, stesso orientamento, stessa immagine e stessa durata."""
+    return (a.width, a.height) == (b.width, b.height) and hamming_hex(a.dhash, b.dhash) <= 2 \
+        and abs(a.video_duration - b.video_duration) <= 0.1 and not _shot_time_differs(a, b)
+
+
+def _same_shot(a: TimelineEntry, b: TimelineEntry) -> bool:
+    """Lo stesso scatto anche se modificato (ruotato, ricompresso...)."""
+    if a.kind != b.kind:
+        return False
+    if a.kind == "video":
+        return a.video_duration > 0 and abs(a.video_duration - b.video_duration) <= 0.5
+    if a.timestamp_source in RELIABLE_TS_SOURCES and a.timestamp_source == b.timestamp_source:
+        return not _shot_time_differs(a, b)
+    return hamming_hex(a.dhash, b.dhash) <= 10
+
+
+def _names_related(a: Any, b: Any) -> bool:
+    """IMG_1234.MOV / IMG_1234_ruotato.mp4 / ruotato-IMG_1234.mp4: un nome contiene l'altro come parola intera."""
+    x, y = sorted((Path(a).stem.lower(), Path(b).stem.lower()), key=len)
+    return len(x) >= 3 and bool(re.search(rf"(?<![^\W_]){re.escape(x)}(?![^\W_])", y)) or file_prefix(a) == file_prefix(b)
+
+
+def _keep_known_metadata(e: TimelineEntry, old: TimelineEntry) -> bool:
+    """ffmpeg e altri programmi perdono spesso data, GPS e fotocamera: dove il file nuovo non li ha si tengono
+    quelli gia' noti. Ritorna True se ha recuperato qualcosa."""
+    kept = False
+    rn, ro = _TS_RANK.get(e.timestamp_source, 0), _TS_RANK.get(old.timestamp_source, 0)
+    # creation_time e' in UTC: senza il GPS del file originale il fuso orario sarebbe sbagliato
+    tz_lost = rn == ro == 2 and old.has_gps and not e.has_gps
+    if rn < ro or rn <= 1 or tz_lost:
+        e.timestamp, e.timestamp_source = old.timestamp_orig or old.timestamp, old.timestamp_source
+        kept = True
+    if not e.has_gps and old.has_gps:
+        e.lat, e.lon, e.gps_accuracy_m, e.location_source = old.lat, old.lon, old.gps_accuracy_m, old.location_source
+        kept = True
+    if not e.device and old.device:
+        e.device = old.device
+        kept = True
+    return kept
+
+
+def _apply_new_content(e: TimelineEntry, fresh: TimelineEntry) -> Tuple[bool, bool]:
+    """Porta in e (con le modifiche dell'utente) i dati riletti dal file. fresh ha gia' i metadati recuperati da
+    _keep_known_metadata. Ritorna (luogo da ricalcolare, regolazioni di geometria azzerate)."""
+    turned = hamming_hex(e.dhash, fresh.dhash) > 10 or (e.width > e.height) != (fresh.width > fresh.height)
+    new_length = abs(e.video_duration - fresh.video_duration) > 0.5
+    moved = fresh.has_gps and (not e.has_gps or haversine_km(e.lat, e.lon, fresh.lat, fresh.lon) > 0.05)
+    was_unreadable = e.ai_note.startswith(_UNREADABLE_NOTES)
+    for f in _CONTENT_FIELDS:
+        setattr(e, f, getattr(fresh, f))
+    e.device = fresh.device
+    if fresh.timestamp != (e.timestamp_orig or e.timestamp):
+        e.timestamp = e.timestamp_orig = fresh.timestamp
+    e.timestamp_source = fresh.timestamp_source
+    if moved:
+        e.lat, e.lon, e.gps_accuracy_m, e.location_source = fresh.lat, fresh.lon, fresh.gps_accuracy_m, "gps"
+    reset = False
+    if turned:  # le regolazioni fatte sull'immagine di prima non valgono piu': un file gia' ruotato girerebbe due volte
+        reset = bool(e.rotate_deg or e.crop_rect or ("straighten_deg" in e.user_edits and e.straighten_deg))
+        e.rotate_deg, e.crop_rect = 0, None
+        e.user_edits = [f for f in e.user_edits if f not in ("rotate_deg", "crop_rect", "straighten_deg")]
+    if "straighten_deg" not in e.user_edits:
+        e.straighten_deg = fresh.straighten_deg
+    if e.kind == "video" and (new_length or was_unreadable):
+        e.video_start, e.video_end = fresh.video_start, fresh.video_end
+        if "duration" in e.user_edits:
+            e.duration = round(min(e.duration, max(0.5, fresh.video_duration - fresh.video_start)), 2)
+        else:
+            e.duration = fresh.duration
+    if not fresh.include:
+        e.include, e.ai_note = False, fresh.ai_note
+    elif was_unreadable:
+        e.ai_note = fresh.ai_note
+        e.include = True
+    return moved, reset
+
+
+def _insert_by_time(entries: List[TimelineEntry], e: TimelineEntry) -> None:
+    """Mette e nel punto giusto della timeline senza spostare gli altri; le mappe restano attaccate all'elemento che segue."""
+    pos = len(entries)
+    if e.dt is not None:
+        pos = next((i for i, x in enumerate(entries) if x.kind != "map" and x.dt is not None and x.dt > e.dt), pos)
+        while 0 < pos < len(entries) and entries[pos - 1].kind == "map":
+            pos -= 1
+    entries.insert(pos, e)
+
+
+def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.ArgumentParser) -> Dict[str, int]:
+    """Allinea la lista del manifest ai file sul disco senza rianalizzare quelli rimasti uguali.
+
+    - rinominati o spostati: riconosciuti da dimensione+data (o dal contenuto), tengono analisi e modifiche dell'utente;
+    - modificati (per esempio ruotati con ffmpeg): si rilegge solo quel file, tenendo selezione, note, luogo e orario;
+    - nuovi: analizzati e inseriti al loro posto; eliminati: tolti dalla lista.
+    Selezione, durate, ordine e mappe degli altri elementi non cambiano."""
+    from concurrent.futures import ThreadPoolExecutor
+    data = read_manifest_json(path)
+    apply_options_to_args(args, data.get("options") or {}, parser)
+    media_dir = Path(args.media_dir or data.get("media_dir") or "").expanduser().resolve()
+    if not (args.media_dir or data.get("media_dir")) or not media_dir.is_dir():
+        raise SystemExit(f"Cartella media non trovata: {media_dir}")
+    photos, videos = scan_media_dir(media_dir, recursive=not args.no_recursive, include_raw=args.include_raw)
+    LOG.info("Trovati %d foto e %d video in %s", len(photos), len(videos), media_dir)
+    if not photos and not videos:
+        raise SystemExit("Nessun media trovato: la lista non e' stata toccata.")
+    kinds: Dict[Path, str] = {**{p: "photo" for p in photos}, **{p: "video" for p in videos}}
+    stats = {p: p.stat() for p in kinds}
+    by_path = {str(p.resolve()): p for p in kinds}
+    by_path.update({str(p): p for p in kinds})
+    entries = [TimelineEntry.from_dict(d) for d in data.get("entries") or [] if isinstance(d, dict)]
+    media = [e for e in entries if e.kind != "map"]
+    cache = ScanCache()
+
+    def signature(e: TimelineEntry) -> Optional[Tuple[float, int]]:
+        if e.file_size:
+            return e.file_mtime, e.file_size
+        row = cache.latest(e.path)  # progetti creati prima della 5.14: la firma sta nella cache dell'analisi
+        return (row[0], row[1]) if row and _same_content(e, TimelineEntry.from_dict(row[2])) else None
+
+    def matches(sig: Optional[Tuple[float, int]], p: Path) -> bool:
+        return sig is not None and sig[1] == stats[p].st_size and abs(sig[0] - stats[p].st_mtime) < 1e-3
+
+    # --- 1. file rimasti al loro posto: uguali, modificati, o sostituiti da un altro scatto ---------------
+    sigs = {id(e): signature(e) for e in media}
+    at_home = [(e, by_path[e.path]) for e in media if e.path in by_path]
+    suspects = [(e, p) for e, p in at_home if not matches(sigs[id(e)], p)]
+    workers = max(1, min(4, (os.cpu_count() or 2)))
+    pl = ProgressLogger("Controllo file", len(suspects))
+    looks: List[TimelineEntry] = []
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for i, look in enumerate(ex.map(lambda ep: _quick_look(ep[0].kind, ep[1]), suspects), 1):
+            looks.append(look)
+            pl.update(i)
+    claimed = {p for e, p in at_home if matches(sigs[id(e)], p)}
+    changed: List[Tuple[TimelineEntry, Path]] = []
+    replaced: List[Tuple[TimelineEntry, Path]] = []
+    resigned = 0  # firme mancanti o vecchie da riscrivere anche se il contenuto e' lo stesso
+    for (e, p), look in zip(suspects, looks):
+        if _same_content(e, look):
+            resigned += 1
+        elif _same_shot(e, look):
+            changed.append((e, p))
+        else:
+            replaced.append((e, p))
+            continue
+        claimed.add(p)
+    # --- 2. stessa dimensione e stessa data sotto un altro nome ----------------------------------------------
+    renamed: List[Tuple[TimelineEntry, Path]] = []
+    lost = [e for e in media if e.path not in by_path] + [e for e, _ in replaced]
+    free = [p for p in kinds if p not in claimed]
+    options = {id(e): [p for p in free if kinds[p] == e.kind and matches(sigs[id(e)], p)] for e in lost}
+    for e in list(lost):
+        cands = [p for p in options[id(e)] if p in free]
+        if len(cands) > 1:  # copie identiche: vince chi ha lo stesso nome in un'altra cartella
+            cands = [p for p in cands if p.name == Path(e.path).name]
+        rivals = [o for o in lost if o is not e and cands and cands[0] in options[id(o)]]
+        if len(cands) == 1 and (not rivals or cands[0].name == Path(e.path).name):
+            renamed.append((e, cands[0]))
+            lost.remove(e)
+            free.remove(cands[0])
+    for e, p in replaced:
+        if e in lost and p in free:
+            changed.append((e, p))
+            lost.remove(e)
+            free.remove(p)
+    # --- 3. analisi dei soli file modificati o sconosciuti -----------------------------------------------------
+    jobs = [(kinds[p], p) for _, p in changed] + [(kinds[p], p) for p in free]
+    fresh: Dict[Path, TimelineEntry] = {}
+    params = ""
+    if jobs:
+        LOG.info("Da analizzare: %d file su %d", len(jobs), len(kinds))
+        ai = AIAnalyzer(offline=args.offline)
+        params = analysis_params(args, ai)
+        pl = ProgressLogger("Analisi media", len(jobs))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for i, e in enumerate(ex.map(lambda j: analyze_media_cached(j[0], j[1], media_dir, ai, cache, params, args), jobs), 1):
+                fresh[jobs[i - 1][1]] = e
+                pl.update(i)
+    # rinominati riconosciuti dal contenuto, o rinominati e modificati insieme (VID_1.MOV -> VID_1_ruotato.mp4)
+    def same_name_and_shot(a: TimelineEntry, b: TimelineEntry) -> bool:
+        # una foto che ha perso l'EXIF non ha piu' un orario da confrontare: basta il nome, dato che l'originale non c'e' piu'
+        return _names_related(a.path, b.path) and (_same_shot(a, b) or (a.kind == "photo" and b.timestamp_source == "file_mtime"))
+
+    for test in (_same_content, same_name_and_shot):
+        pairs = [(e, p) for e in lost for p in free if e.kind == kinds[p] and test(e, fresh[p])]
+        for e, p in pairs:
+            if sum(1 for x in pairs if x[0] is e) == 1 and sum(1 for x in pairs if x[1] == p) == 1:
+                (renamed if test is _same_content else changed).append((e, p))
+                lost.remove(e)
+                free.remove(p)
+    if len(lost) > 5 and len(lost) > len(media) / 2:
+        cache.close()
+        raise SystemExit(f"Mancano {len(lost)} file su {len(media)}: la lista non e' stata toccata. Controlla che il disco o la "
+                         "condivisione di rete sia montata e che la cartella media sia giusta. Se li hai davvero eliminati usa Ri-analizza.")
+    # --- 4. aggiornamento degli elementi ------------------------------------------------------------------------
+    result = {"renamed": 0, "changed": len(changed), "added": len(free), "removed": len(lost), "reset": 0}
+    offsets = data.get("time_offsets") or {}
+    new_names: Dict[str, str] = {}
+    locate: List[TimelineEntry] = []
+    reposition: List[TimelineEntry] = []
+
+    def set_name(e: TimelineEntry, p: Path) -> None:
+        old = e.rel_path or e.path
+        for k, v in {**_name_fields(p), "rel_path": str(p.relative_to(media_dir))}.items():
+            setattr(e, k, v)
+        if e.rel_path != old:
+            result["renamed"] += 1
+            new_names[Path(old).name] = p.name
+            LOG.info("Rinominato: %s -> %s", old, e.rel_path)
+
+    def remember(p: Path, e: TimelineEntry) -> None:
+        """I metadati recuperati valgono anche per una futura analisi completa."""
+        d = {**e.to_dict(), "timestamp_orig": None, "timestamp_manual": None}
+        if e.location_source == "gemello":
+            d.update(lat=None, lon=None, gps_accuracy_m=None)
+        if e.timestamp_source in ALIGNED_TS_SOURCES:  # l'allineamento lo rifara' l'analisi completa
+            d["timestamp_source"] = "creation_time" if e.kind == "video" else "exif"
+        d["location_source"] = ""
+        cache.put(p, f"{params}|{e.kind}", {**d, "tilt_algo": TILT_ALGO_VERSION} if e.kind == "photo" else d)
+
+    for e, p in renamed:
+        cache.copy_path(e.path, p)
+        set_name(e, p)
+    for e, p in changed:
+        before = e.timestamp
+        if _keep_known_metadata(fresh[p], e):
+            remember(p, fresh[p])
+        moved, reset = _apply_new_content(e, fresh[p])
+        set_name(e, p)
+        apply_time_corrections([e], offsets)
+        result["reset"] += reset
+        if moved:
+            locate.append(e)
+        if e.timestamp != before:
+            reposition.append(e)
+        LOG.info("Modificato: %s (%dx%d)%s", e.rel_path, e.width, e.height,
+                 ", rotazione e ritaglio fatti nel programma azzerati" if reset else "")
+    for e in media:
+        if e not in lost and e.path in by_path:
+            st = stats[by_path[e.path]]
+            e.file_size, e.file_mtime = st.st_size, st.st_mtime
+    if new_names:  # "Esclusa: stessa scena del video X": X ora si chiama in un altro modo
+        rx = re.compile(r"(?<![\w.\-])(" + "|".join(re.escape(n) for n in sorted(new_names, key=len, reverse=True)) + r")(?![\w\-])")
+        for e in entries:
+            e.ai_note = rx.sub(lambda m: new_names[m.group(1)], e.ai_note)
+            e.note = rx.sub(lambda m: new_names[m.group(1)], e.note)
+    gone = {id(e) for e in lost} | {id(e) for e in reposition}
+    for e in lost:
+        LOG.info("Tolto dalla lista (file non trovato): %s", e.rel_path)
+    entries = [e for e in entries if id(e) not in gone]
+    known = [e for e in entries if e.kind != "map"]
+    added = [fresh[p] for p in free]
+    for e in added:
+        orig = next((o for o in known if o.kind == e.kind and _names_related(o.path, e.path) and _same_shot(o, e)), None)
+        if orig is not None:
+            if _keep_known_metadata(e, orig):
+                remember(Path(e.path), e)
+            if e.include and e.kind == "video":
+                e.include = False
+                e.ai_note = f"Esclusa: sembra una copia di {Path(orig.path).name}"
+        LOG.info("Aggiunto: %s", e.rel_path)
+    apply_time_corrections(added, offsets)
+    locate += added
+    if locate:
+        geo = LocalItalianGeoDB(offline=args.offline) if any(e.has_gps for e in locate) else None
+        geolocate_entries(known + reposition + added, geo, infer_same_min=args.infer_location_min,
+                          infer_other_min=args.infer_location_other_min, targets=locate)
+    if added and not args.keep_duplicates:
+        # doppioni come nell'analisi, ma su copie: sugli elementi gia' in lista contano solo se la causa e' un file nuovo
+        everyone = known + reposition + added
+        copies = [dataclasses.replace(e) for e in everyone]
+        deduplicate_entries(copies, name_match=args.name_match)
+        names = {Path(e.path).name for e in added}
+        for e, c in zip(everyone, copies):
+            is_new = any(e is a for a in added)
+            if e.include and not c.include and (is_new or ("include" not in e.user_edits and any(n in c.ai_note for n in names))):
+                e.include, e.ai_note = False, c.ai_note
+                if not is_new:
+                    LOG.info("%s: %s", e.rel_path, e.ai_note)
+    durations = [e.duration for e in known if e.kind == "photo" and e.include and e.duration > 0]
+    for e in added:
+        if e.kind == "photo":
+            e.duration = round(float(np.median(durations)) if durations else (args.min_photo_dur + args.max_photo_dur) / 2.0, 2)
+        if e.include and not e.ai_note:
+            e.ai_note = "Aggiunta con Aggiorna lista"
+    for e in sorted(reposition + added, key=lambda e: (e.dt or _dt.datetime.max, e.path)):
+        _insert_by_time(entries, e)
+    cache.close()
+    touched = any(result.values())
+    unsigned = any(isinstance(d, dict) and d.get("kind") != "map" and not d.get("file_size") for d in data.get("entries") or [])
+    if touched or resigned or unsigned:
+        data["entries"] = [e.to_dict() for e in entries]
+        data["stats"] = trip_stats(entries, args.map_min_items)
+        write_manifest_json(path, data, backup=touched)
+    LOG.info("Lista aggiornata: %d rinominati, %d modificati, %d nuovi, %d tolti, %d invariati", result["renamed"], result["changed"],
+             result["added"], result["removed"], len(media) - len({id(e) for e, _ in renamed + changed}) - len(lost))
+    print(f"[REFRESH] {json.dumps(result)}", flush=True)
+    return result
 
 
 PLACE_DETAIL_LEVELS = ("localita", "quartiere", "citta", "paese")
@@ -5181,6 +5616,9 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--dry-run", action="store_true", help="solo analisi + manifest, niente video")
     g.add_argument("--export-manifest", metavar="JSON", help="salva il manifest dell'analisi")
     g.add_argument("--from-manifest", metavar="JSON", help="renderizza da un manifest (anche modificato con la web app)")
+    g.add_argument("--refresh-manifest", metavar="JSON",
+                   help="aggiorna la lista foto/video di un manifest senza rianalizzare tutto: ritrova i file rinominati o "
+                        "spostati, rilegge solo quelli modificati, aggiunge i nuovi e toglie quelli eliminati; poi esce")
     g.add_argument("--debug", action="store_true")
     g.add_argument("--log-file", nargs="?", const="", default=None, metavar="PERCORSO",
                    help="scrive il log su file (default: <output>.log)")
@@ -5216,6 +5654,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     title = args.title
     subtitle = args.subtitle
     try:
+        if args.refresh_manifest:
+            refresh_manifest(Path(args.refresh_manifest), args, parser)
+            LOG.info("Lista aggiornata in %s", fmt_hms(time.time() - t0))
+            return 0
         if args.from_manifest:
             man = load_manifest(Path(args.from_manifest))
             apply_options_to_args(args, man.get("options") or {}, parser)
