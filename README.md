@@ -81,7 +81,7 @@ Servizio sempre attivo (Linux con systemd): `./install_systemd_service.sh` (serv
    scena (stesso prefisso o entro 15 s con dHash ≤ 13), tra le raffiche entro 120 s (dHash ≤ 9) resta la migliore.
 6. **Foto**: raddrizzamento orizzonte 0.7°–7.5° con ritaglio senza bordi neri (`--no-straighten`); dalla v5.9.4 si
    basa su orizzonte, verticali e orizzontali insieme, compensa la prospettiva e nel dubbio non tocca la foto (per
-   aggiornare un progetto esistente basta la Ri-analisi: le correzioni fatte a mano restano). Editor non
+   aggiornare un progetto esistente basta 🔄 Ri-analizza: la timeline e le correzioni fatte a mano restano). Editor non
    distruttivo dal manifest (`rotate_deg`, `straighten_deg`, `adj_auto`, `adj_shadows`, `adj_exposure`, `adj_contrast`,
    `adj_saturation`, `adj_temperature`), Ken Burns con easing e safe-frame sui volti; le foto orizzontali e quadrate
    (4:3, 3:2, 1:1) sono ritagliate a riempire il 16:9 centrando sui volti, le verticali restano intere su sfondo
@@ -139,13 +139,21 @@ Tutte le opzioni: `python montaggio_vacanze.py --help`.
   tolto file fuori dal programma. I file rinominati vengono riconosciuti e tengono analisi e modifiche; quelli modificati
   (per esempio ruotati con ffmpeg) sono gli unici a essere riletti, tenendo selezione, note, luogo e orario anche se ffmpeg
   ha perso data e GPS; i nuovi vengono analizzati e messi al loro posto, quelli eliminati tolti. Selezione, durate, ordine e
-  mappe del resto non cambiano (**🔄 Ri-analizza** invece le ricalcola). Se accanto a un video c'è una sua copia
+  mappe del resto non cambiano. Se accanto a un video c'è una sua copia
   (`VID_1.mp4` e `VID_1_ruotato.mp4`), la copia entra in lista esclusa. Se manca più di metà dei file (disco non montato)
   la lista non viene toccata. Da riga di comando: `python montaggio_vacanze.py --refresh-manifest progetto.json`.
 - **Rotazione dei video** (v5.14): aprendo un video, **↺ Ruota -90°** / **↻ Ruota +90°** lo girano nella miniatura, nelle
   anteprime e nel video finale (`rotate_deg` nel manifest); il file originale non viene toccato, quindi ffmpeg non serve più.
-- **＋ Nuovo Progetto** chiede la cartella del progetto e la cartella media (con analisi automatica); **🔄 Ri-analizza**
-  conserva le modifiche manuali. La cartella media di un progetto aperto si cambia con **Sfoglia…** accanto a 📁 Media.
+- **🔄 Ri-analizza** (v5.15) rilegge tutti i media e aggiorna i nomi dei luoghi **senza toccare il montaggio**: selezione, durate,
+  ordine, mappe, note e correzioni restano. Nelle mappe cambia solo il nome della città, se è stato corretto; le etichette
+  scritte a mano non cambiano mai, e senza rete restano i nomi già presenti. I file nuovi, rinominati o tolti sono trattati
+  come in 📋 Aggiorna lista. Durante l'operazione la scheda del progetto è bloccata. Da riga di comando: `--reanalyze-manifest progetto.json`.
+- **✨ Nuova timeline** (v5.15) propone da capo selezione, durate, ordine e mappe e le salva in un **nuovo progetto**:
+  `viaggio.json` → `viaggio_V2.json`, poi `_V3`… (anche il video di uscita prende lo stesso numero). Il progetto di partenza
+  non viene modificato. Si riportano titoli, musica, opzioni, filtro media, luoghi aggiunti e le correzioni ai singoli file (orari,
+  località scritte a mano, rotazione, ritaglio, colori); non le scelte di montaggio (incluse/escluse, durate, mappe a mano).
+  Da riga di comando: `--new-timeline progetto.json`.
+- **＋ Nuovo Progetto** chiede la cartella del progetto e la cartella media (con analisi automatica). La cartella media di un progetto aperto si cambia con **Sfoglia…** accanto a 📁 Media.
 - Browser delle cartelle del server per Media, MP3 e Output, con scorciatoie e conteggio media/mp3/mp4.
 - Badge live sull'output (`✓ Nuovo file` / `⚠ Esiste già`), **▶ Apri MP4**, conferma prima di sovrascrivere
   (`Sovrascrivi` / `Usa _v2.mp4` / `Annulla`).
@@ -161,16 +169,16 @@ Tutte le opzioni: `python montaggio_vacanze.py --help`.
   l'orologio della fotocamera era sbagliato), oppure **⇠ Sposta prima / Sposta dopo ⇢** per cambiare posizione nella
   timeline. Il pulsante **🕒 Orari fotocamere** elenca i dispositivi e permette di scrivere la correzione (`+1h`,
   `-2h30m`, `+0:42`, `+1d`). La timeline si riordina subito; i file originali non vengono toccati (manifest:
-  `time_offsets`, `timestamp_orig`, `timestamp_manual`) e le correzioni restano anche dopo **🔄 Ri-analizza**, che
-  ricalcola pure le mappe tra le tappe. Da riga di comando: `--time-offset "Canon EOS 200D=+1h"`.
+  `time_offsets`, `timestamp_orig`, `timestamp_manual`) e le correzioni restano anche dopo **🔄 Ri-analizza**;
+  per ricalcolare le mappe tra le tappe serve **✨ Nuova timeline**. Da riga di comando: `--time-offset "Canon EOS 200D=+1h"`.
 - **⛔ Filtro media** (v5.7): sceglie quali media entrano nel video senza toccarli uno a uno. Si imposta il
   **periodo** (dal/al, ora facoltativa), si escludono **giorni** con un clic, **fasce orarie**, **fotocamere/telefoni**,
   **foto o video**, **sottocartelle** e, se serve, i media **senza data**; il riepilogo dice subito quanti restano. Le
   schede fuori filtro hanno la barra arancione **⛔ FUORI FILTRO** con il motivo, e il filtro «Fuori filtro» le mostra
   tutte; **+ Forza** ne mette una nel video comunque. Il filtro è salvato nel progetto (`media_filter`; per file
   `filter_override`), vale per anteprime e render, usa l'orario corretto 🕒 e si può cambiare o togliere quando si
-  vuole. Dopo averlo cambiato: **⏱ Adatta foto MP3** ricalcola le durate, **🔄 Ri-analizza** ripesca anche le foto
-  scartate per la durata della musica e rifà le mappe solo sui media rimasti. Da riga di comando: `--date-from
+  vuole. Dopo averlo cambiato: **⏱ Adatta foto MP3** ricalcola le durate, **✨ Nuova timeline** ripesca, in un nuovo progetto, le
+  foto scartate per la durata della musica e rifà le mappe solo sui media rimasti. Da riga di comando: `--date-from
   2026-08-10 --date-to 2026-08-20T18:00 --exclude-day 2026-08-15`.
 - **🗺＋ Mappe a scelta** (v5.5): il pulsante 🗺＋ su ogni scheda inserisce una mappa animata subito dopo
   quell'elemento (cioè tra quella foto e la successiva). Partenza e arrivo si propongono dai luoghi delle due foto

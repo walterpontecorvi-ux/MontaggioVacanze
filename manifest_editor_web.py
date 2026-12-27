@@ -104,6 +104,9 @@ load_settings = mv.load_settings
 save_settings = mv.save_settings
 
 
+IN_PLACE_MODES = ("analyze", "reanalyze", "refresh")  # job che riscrivono il progetto aperto
+
+
 def is_project_file(p: Path) -> Optional[Dict[str, Any]]:
     """Ritorna il contenuto se il .json e' un progetto MontaggioVacanze, altrimenti None."""
     try:
@@ -258,7 +261,7 @@ class JobManager:
         self.stage = ""
         self.eta = ""
         self.output = ""
-        self.result: Dict[str, int] = {}  # riepilogo di "Aggiorna lista"
+        self.result: Dict[str, int] = {}  # riepilogo di "Aggiorna lista" e "Ri-analizza"
         self.returncode: Optional[int] = None
         self.started = 0.0
         self.ended = 0.0
@@ -270,6 +273,11 @@ class JobManager:
                     "lines": self.lines[since:], "next": len(self.lines),
                     "elapsed": round((self.ended or time.time()) - self.started, 1) if self.started else 0,
                     "output_exists": bool(self.output) and Path(self.output).exists()}
+
+    def rewriting(self, name: str) -> bool:
+        """True mentre un job sta per riscrivere quel progetto: un salvataggio adesso andrebbe perso."""
+        with self.lock:
+            return self.status == "running" and self.mode in IN_PLACE_MODES and self.name == name
 
     def start(self, mode: str, name: str, cmd: List[str], output: str = "") -> None:
         with self.lock:
@@ -774,6 +782,9 @@ class ManifestHandler(BaseHTTPRequestHandler):
         data = body.get("data")
         if not isinstance(data, dict):
             raise ValueError("Dati del manifest mancanti")
+        assert self.jobs is not None
+        if self.jobs.rewriting(p.name):
+            raise ValueError("Il progetto e' in aggiornamento: riprova quando ha finito")
         data.pop("_local", None)
         data.setdefault("app", mv.APP_NAME)
         data.setdefault("version", mv.MANIFEST_VERSION)
@@ -838,9 +849,15 @@ class ManifestHandler(BaseHTTPRequestHandler):
             cmd += cli_flags_from_options(data.get("options") or {})
             cmd += ["--dry-run", "--export-manifest", str(p)]
             out_file = ""
-        elif mode == "refresh":
-            cmd += ["--refresh-manifest", str(p)]
+        elif mode in ("refresh", "reanalyze"):
+            cmd += [f"--{mode}-manifest", str(p)]
             out_file = ""
+        elif mode == "new-timeline":  # il progetto p resta com'e': la proposta va in un file nuovo
+            dst = mv.versioned_path(p)
+            cmd += ["--new-timeline", str(p), "--export-manifest", str(dst)]
+            if not data.get("output"):
+                cmd += ["-o", str(self._default_output(dst))]
+            out_file, p = "", dst
         elif mode in ("preview", "preview360"):
             o = Path(out)
             out_file = str(o.with_name(o.stem + "_preview.mp4"))
@@ -863,7 +880,9 @@ class ManifestHandler(BaseHTTPRequestHandler):
             raise ValueError("Progetto non trovato")
         data = mv.read_manifest_json(p)
         mode = body.get("mode", "")
-        if mode in ("analyze", "refresh") and not data.get("media_dir"):
+        if mode in ("analyze", "reanalyze"):  # solo un progetto ancora vuoto riceve una timeline: le altre non si toccano
+            mode = "reanalyze" if data.get("entries") else "analyze"
+        if mode in IN_PLACE_MODES + ("new-timeline",) and not data.get("media_dir"):
             raise ValueError("Il progetto non ha una cartella media")
         out = self._start_job(mode, p, data, body.get("output") or None)
         self._json({"ok": True, "output": out})
@@ -1201,6 +1220,8 @@ main{padding:14px 16px 160px}
 .card .note{font-size:12px;color:#c7cad3;min-height:16px}
 .card .note.forced{color:#9ff0bf}
 .mapth{width:100%;height:100%;display:flex;align-items:center;justify-content:center;flex-direction:column;background:radial-gradient(circle at 50% 40%,#22436a,#0f1b2b);color:#fff;font-weight:600;gap:6px;text-align:center;padding:10px}
+header .render{margin-left:auto}
+#proj[inert]{opacity:.55}
 #jobpanel{position:fixed;left:0;right:0;bottom:0;z-index:30;background:#16181ef2;border-top:1px solid var(--line);padding:10px 16px;display:none}
 #jobpanel .pbar{height:10px;background:#0c0d10;border-radius:6px;overflow:hidden;flex:1;min-width:160px}
 #jobpanel .pbar div{height:100%;width:0;background:linear-gradient(90deg,#3b7cff,#41c48a);transition:width .3s}
@@ -1276,7 +1297,8 @@ main{padding:14px 16px 160px}
   <button id="btn-projects" title="Scegli il progetto e la cartella dei progetti">📂 Progetti</button>
   <select id="projsel" title="Progetti .json nella cartella di lavoro"></select>
   <button id="btn-new" class="pri">＋ Nuovo Progetto</button>
-  <button id="btn-reanalyze">🔄 Ri-analizza</button>
+  <button id="btn-reanalyze" title="Rilegge foto e video e aggiorna i nomi dei luoghi senza toccare il tuo lavoro: selezione, durate, ordine, mappe e correzioni restano">🔄 Ri-analizza</button>
+  <button id="btn-newtl" title="Propone da capo selezione, durate, ordine e mappe in un nuovo progetto (_V2, _V3…). Questo progetto resta com'è">✨ Nuova timeline</button>
   <button id="btn-save">💾 Salva</button>
   <span id="savestate" class="mute"></span>
   <span class="sp"></span>
@@ -2021,7 +2043,7 @@ function afterTimeChange(e,msg){
   const moved=applyTimes();markDirty();
   if(e&&$("#lightbox").classList.contains("show")){S.lb.list=visible();S.lb.idx=S.lb.list.indexOf(e);if(S.lb.idx<0){S.lb.list=[e];S.lb.idx=0;}syncLB();}else render();
   const hasMaps=S.data.entries.some(x=>x.kind==="map");
-  toast(msg+(moved?T(" Timeline riordinata."):"")+(moved&&hasMaps?T(" Le mappe tra le tappe si aggiornano con 🔄 Ri-analizza."):""),moved&&hasMaps?6000:3500);
+  toast(msg+(moved?T(" Timeline riordinata."):"")+(moved&&hasMaps?T(" Le mappe tra le tappe si aggiornano solo con ✨ Nuova timeline."):""),moved&&hasMaps?6000:3500);
 }
 function syncTime(e){
   if(e.kind==="map")return;effTs(e);
@@ -2141,7 +2163,7 @@ $("#fl-per-clear").onclick=()=>{["#fl-from-d","#fl-from-t","#fl-to-d","#fl-to-t"
 $("#fl-addrange").onclick=()=>{const ts=mediaTimeline().map(e=>e.timestamp).filter(Boolean).sort();const d=(ts[0]||"").slice(0,10);flRangeRow({from:d?d+"T12:00":"",to:d?d+"T14:00":""});flRender();};
 function flDone(msg){closeModal("m-filter");markDirty();syncFilterCache();
   const n=S.data.entries.filter(e=>filterReason(e)).length;render();
-  toast(msg||(S._flt?T`Filtro applicato: ${n} media fuori filtro. Premi «⏱ Adatta foto MP3» per ricalcolare le durate, oppure 🔄 Ri-analizza per ripescare foto scartate per la musica e aggiornare le mappe.`:T("Filtro disattivato.")),7000);}
+  toast(msg||(S._flt?T`Filtro applicato: ${n} media fuori filtro. Premi «⏱ Adatta foto MP3» per ricalcolare le durate, oppure ✨ Nuova timeline per ripescare in un nuovo progetto le foto scartate per la musica e rifare le mappe.`:T("Filtro disattivato.")),7000);}
 $("#fl-apply").onclick=()=>{flRead();const f=normFilter(FL.f);
   for(const r of f.exclude_ranges)if(r.from&&r.to&&r.from>r.to){toast(T("Una fascia oraria finisce prima di iniziare"),4000);return;}
   if(f.date_from&&f.date_to&&fBound(f.date_from,false)>fBound(f.date_to,true)){toast(T("Il periodo finisce prima di iniziare"),4000);return;}
@@ -2243,12 +2265,14 @@ async function createProject(){
 }
 
 // ---------- runner ----------
-$("#btn-reanalyze").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"analyze"});S.pendingOpen=S.name;startPolling(T("Ri-analisi"));}catch(e){toast(e.message);}};
+$("#btn-reanalyze").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"reanalyze"});S.pendingOpen=S.name;startPolling(T("Ri-analisi"));}catch(e){toast(e.message);}};
+$("#btn-newtl").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"new-timeline"});startPolling(T("Nuova timeline"));}catch(e){toast(e.message);}};
 $("#btn-refresh").onclick=async()=>{if(!S.name)return;await save();try{await post("/api/run",{name:S.name,mode:"refresh"});S.pendingOpen=S.name;startPolling(T("Aggiornamento lista"));}catch(e){toast(e.message);}};
-function refreshSummary(r){
-  const p=[];if(r.renamed)p.push(T`rinominati: ${r.renamed}`);if(r.changed)p.push(T`modificati: ${r.changed}`);if(r.added)p.push(T`nuovi: ${r.added}`);if(r.removed)p.push(T`tolti: ${r.removed}`);
+function refreshSummary(r,full){
+  const p=[];if(r.places)p.push(T`luoghi aggiornati: ${r.places}`);if(r.renamed)p.push(T`rinominati: ${r.renamed}`);if(r.changed)p.push(T`modificati: ${r.changed}`);if(r.added)p.push(T`nuovi: ${r.added}`);if(r.removed)p.push(T`tolti: ${r.removed}`);
+  if(full&&!p.length)return T("Ri-analisi completata: la timeline e le tue modifiche sono rimaste come prima");
   if(!p.length)return T("Lista già aggiornata: nessun file cambiato");
-  return T("Lista aggiornata: ")+p.join(", ")+(r.reset?T`. Rotazione o ritaglio azzerati su ${r.reset} file già ruotati fuori dal programma`:"")+(r.added||r.removed?T(". Premi «⏱ Adatta foto MP3» per ricalcolare le durate"):"");
+  return (full?T("Ri-analisi completata, timeline conservata. "):T("Lista aggiornata: "))+p.join(", ")+(r.reset?T`. Rotazione o ritaglio azzerati su ${r.reset} file già ruotati fuori dal programma`:"")+(r.added||r.removed?T(". Premi «⏱ Adatta foto MP3» per ricalcolare le durate"):"");
 }
 $("#btn-render").onclick=async()=>{
   if(!S.name)return;const mode=PREVIEW_MODE[$("#f-format").value],title=renderTitle();await save();
@@ -2262,17 +2286,20 @@ $("#btn-render").onclick=async()=>{
 function startPolling(title){
   $("#jobpanel").style.display="block";$("#jobtitle").textContent=title;$("#joblog").textContent="";$("#player").style.display="none";S.job.since=0;
   $("#btn-cancel").style.display="";clearInterval(S.job.poll);S.job.poll=setInterval(pollJob,700);pollJob();
-  ["btn-refresh","btn-reanalyze","btn-render"].forEach(id=>$("#"+id).disabled=true);
+  ["btn-refresh","btn-reanalyze","btn-newtl","btn-render"].forEach(id=>$("#"+id).disabled=true);
 }
 async function pollJob(){
   let j;try{j=await api("/api/job?since="+S.job.since);}catch(e){return;}
   S.job.since=j.next;const log=$("#joblog");if(j.lines.length){log.textContent+=j.lines.join("\n")+"\n";log.scrollTop=log.scrollHeight;}
   $("#jobbar").style.width=j.progress+"%";$("#jobpct").textContent=j.progress.toFixed(0)+"%";$("#jobstage").textContent=TD(j.stage);$("#jobeta").textContent=j.eta?"ETA "+j.eta:"";
+  // mentre il progetto viene riscritto le modifiche andrebbero perse: la scheda si blocca fino alla fine
+  $("#proj").inert=j.status==="running"&&["analyze","reanalyze","refresh"].includes(j.mode)&&j.name===S.name;
   if(j.status!=="running"){
-    clearInterval(S.job.poll);$("#btn-cancel").style.display="none";["btn-refresh","btn-reanalyze","btn-render"].forEach(id=>$("#"+id).disabled=false);
+    clearInterval(S.job.poll);$("#btn-cancel").style.display="none";["btn-refresh","btn-reanalyze","btn-newtl","btn-render"].forEach(id=>$("#"+id).disabled=false);
     if(j.status==="done"){$("#jobtitle").textContent+=" ✓";if(j.output&&j.output_exists){showVideo(j.output);checkOutput();}
       if(j.mode==="analyze"){const n=S.pendingOpen||S.name;S.dirty=false;await loadList(n);toast(T("Analisi completata"));}
-      if(j.mode==="refresh"){const n=S.pendingOpen||S.name;S.dirty=false;await loadList(n);toast(refreshSummary(j.result||{}),7000);}}
+      if(j.mode==="refresh"||j.mode==="reanalyze"){const n=S.pendingOpen||S.name;S.dirty=false;await loadList(n);toast(refreshSummary(j.result||{},j.mode==="reanalyze"),7000);}
+      if(j.mode==="new-timeline"){if(S.dirty)await save();await loadList(j.name);toast(T`Nuova timeline salvata in ${j.name}. Il progetto di prima è rimasto com'era.`,7000);}}
     else if(j.status==="error"){$("#jobtitle").textContent+=T(" ✕ errore");log.style.display="block";}
     else if(j.status==="cancelled"){$("#jobtitle").textContent+=T(" ■ annullato");}
   }
