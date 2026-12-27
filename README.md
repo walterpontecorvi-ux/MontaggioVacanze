@@ -70,7 +70,9 @@ Servizio sempre attivo (Linux con systemd): `./install_systemd_service.sh` (serv
    usa quello inglese, che diventa il nome italiano GeoNames quando coincide (es. "Addis Ababa" → "Addis Abeba");
    i nomi in altri alfabeti (amarico, greco, cirillico…) vengono scartati e il comune ricade su GeoNames;
    dalla v5.9.3, se il nome non è italiano, si cerca la traduzione nell'oggetto città di OSM (`name:it`) e poi
-   nell'etichetta italiana di Wikidata (anche per i POI senza `name:it`), con cache permanente; offline si usa GeoNames, dove i quartieri (PPLX) non vengono più scambiati per comuni.
+   nell'etichetta italiana di Wikidata (anche per i POI senza `name:it`), con cache permanente; dalla v5.14.1 la prima richiesta
+   è solo in italiano (in Italia il nome locale è già italiano: "Fortezza del Priamar", non "Priamar Fortress"),
+   l'inglese si chiede solo per i nomi non latini, e anche i POI GeoNames passano da Wikidata (P1566); offline si usa GeoNames, dove i quartieri (PPLX) non vengono più scambiati per comuni.
    Se il dispositivo dichiara una precisione GPS scarsa (>100 m niente POI, >300 m niente quartiere) l'etichetta resta
    sul comune. POI turistici da Nominatim (solo se il punto cade nell'oggetto) o dai dump GeoNames per Paese;
    mari da Natural Earth (`In navigazione • Mar Tirreno`). `location_name` (etichetta sul video) è separato da

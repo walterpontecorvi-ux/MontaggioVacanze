@@ -86,7 +86,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.14.0"
+APP_VERSION = "5.14.1"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -2520,16 +2520,26 @@ class LocalItalianGeoDB:
                 cached = json.loads(row[0]) if row[0] else None
                 # risposte salvate da versioni precedenti con nomi in alfabeti non latini (es. amarico):
                 # si richiedono di nuovo a Nominatim; offline si tengono solo i campi in caratteri latini
-                if not cached or self.offline or not _has_non_latin_fields(cached):
+                # ... e quelle con un POI salvate prima della v5.14.1, che potevano avere il nome inglese
+                # ("Priamar Fortress" invece di "Fortezza del Priamar")
+                stale = bool(cached) and (_has_non_latin_fields(cached)
+                                          or (cached.get("poi") and cached.get("v", 1) < OSM_REV_VERSION))
+                if not cached or self.offline or not stale:
                     return _latin_only_fields(cached) if cached else None
         except Exception:
             pass
         if self.offline:
             return None
-        data = self._nominatim_reverse(lat, lon, zoom=18, extratags=1)
+        # prima solo in italiano: dove manca name:it Nominatim usa il nome locale (in Italia e' italiano);
+        # l'inglese solo se il nome locale non e' in caratteri latini (amarico, greco, cirillico...)
+        data = self._nominatim_reverse(lat, lon, zoom=18, extratags=1, langs="it")
         if data is None:
             return None
+        if _raw_has_non_latin(data):
+            data = self._nominatim_reverse(lat, lon, zoom=18, extratags=1) or data
         parsed = parse_nominatim_reverse(data, lat, lon) if isinstance(data, dict) and not data.get("error") else None
+        if parsed:
+            parsed["v"] = OSM_REV_VERSION
         try:
             db = sqlite3.connect(str(self.poi_cache_path))
             db.execute("INSERT OR REPLACE INTO osm_rev VALUES (?,?,?)",
@@ -2540,7 +2550,7 @@ class LocalItalianGeoDB:
             pass
         return parsed
 
-    def _remote_json(self, url: str, timeout: float = 12.0) -> Optional[Any]:
+    def _remote_json(self, url: str, timeout: float = 12.0, langs: Optional[str] = None) -> Optional[Any]:
         """GET JSON con rate limit 1 richiesta/s (policy Nominatim) e pausa di 2 minuti dopo 3 errori consecutivi."""
         if self.offline:
             return None
@@ -2554,7 +2564,7 @@ class LocalItalianGeoDB:
                 time.sleep(wait)
             self._last_osm = time.time()
         try:
-            data = json.loads(http_get(url, timeout=timeout, headers={"Accept-Language": NOMINATIM_LANGS}).decode("utf-8"))
+            data = json.loads(http_get(url, timeout=timeout, headers={"Accept-Language": langs or NOMINATIM_LANGS}).decode("utf-8"))
             self._osm_fail = 0
             return data
         except Exception as e:
@@ -2562,12 +2572,15 @@ class LocalItalianGeoDB:
             LOG.debug("servizio di geocoding non raggiungibile (%s): %s", url.split("?")[0], e)
             return None
 
-    def _nominatim_reverse(self, lat: float, lon: float, zoom: int = 18, extratags: int = 0) -> Optional[Dict[str, Any]]:
+    def _nominatim_reverse(self, lat: float, lon: float, zoom: int = 18, extratags: int = 0,
+                           langs: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        langs = langs or NOMINATIM_LANGS
         params = {"format": "jsonv2", "lat": f"{lat:.6f}", "lon": f"{lon:.6f}", "zoom": zoom,
-                  "accept-language": NOMINATIM_LANGS, "namedetails": 1, "addressdetails": 1}
+                  "accept-language": langs, "namedetails": 1, "addressdetails": 1}
         if extratags:
             params["extratags"] = 1
-        data = self._remote_json("https://nominatim.openstreetmap.org/reverse?" + urllib.parse.urlencode(params))
+        data = self._remote_json("https://nominatim.openstreetmap.org/reverse?" + urllib.parse.urlencode(params),
+                                 langs=langs)
         return data if isinstance(data, dict) else None
 
     # ---- traduzione italiana dei nomi (GeoNames, OSM name:it, Wikidata) -----
@@ -2606,6 +2619,27 @@ class LocalItalianGeoDB:
         lab = lab.strip() if _is_latin(lab) else ""
         self._it_cache_put(key, lab)
         return lab
+
+    def wikidata_qid_for_geonames(self, gid: Any) -> str:
+        """Elemento Wikidata con quell'ID GeoNames (proprieta' P1566), cache permanente. "" se non trovato."""
+        try:
+            gid = int(gid)
+        except (TypeError, ValueError):
+            return ""
+        key = f"gnwd:{gid}"
+        hit = self._it_cache_get(key)
+        if hit is not None:
+            return hit
+        data = self._remote_json("https://www.wikidata.org/w/api.php?" + urllib.parse.urlencode(
+            {"action": "query", "list": "search", "srsearch": f"haswbstatement:P1566={gid}", "srlimit": 1,
+             "format": "json"}))
+        if not isinstance(data, dict) or "query" not in data:
+            return ""
+        res = (data.get("query") or {}).get("search") or []
+        qid = str(res[0].get("title") or "") if res else ""
+        qid = qid if re.fullmatch(r"Q\d+", qid) else ""
+        self._it_cache_put(key, qid)
+        return qid
 
     def italian_city_name(self, name: str, cc: str, lat: float, lon: float,
                           gn_city: Optional[Mapping[str, Any]] = None) -> str:
@@ -2675,7 +2709,7 @@ class LocalItalianGeoDB:
                     db.execute("INSERT OR REPLACE INTO gn_done VALUES (?)", (cc,))
                     db.commit()
                     tmp.unlink(missing_ok=True)
-            rows = db.execute("SELECT name, lat, lon, fcode FROM gn_poi WHERE cc=?", (cc,)).fetchall()
+            rows = db.execute("SELECT name, lat, lon, fcode, id FROM gn_poi WHERE cc=?", (cc,)).fetchall()
             db.close()
             if rows:
                 from scipy.spatial import cKDTree
@@ -2688,6 +2722,11 @@ class LocalItalianGeoDB:
             self._poi_trees[cc] = None
 
     def geonames_poi(self, lat: float, lon: float, cc: str, max_km: float = 0.6) -> Optional[str]:
+        r = self.geonames_poi_info(lat, lon, cc, max_km)
+        return r[0] if r else None
+
+    def geonames_poi_info(self, lat: float, lon: float, cc: str, max_km: float = 0.6) -> Optional[Tuple[str, Any]]:
+        """(nome, id GeoNames) del POI turistico GeoNames piu' vicino entro max_km."""
         self._ensure_gn_country(cc)
         t = self._poi_trees.get(cc)
         if not t:
@@ -2700,7 +2739,7 @@ class LocalItalianGeoDB:
             name, fcode = rows[int(i)][0], rows[int(i)][3]
             if fcode in ACCOMMODATION_FEATURE_CODES or is_accommodation_name(name):
                 continue  # la cache puo' contenere hotel scaricati da versioni precedenti
-            return name
+            return name, (rows[int(i)][4] if len(rows[int(i)]) > 4 else None)
         return None
 
     # ---- mari offshore (Natural Earth) --------------------------------------
@@ -2790,9 +2829,16 @@ class LocalItalianGeoDB:
             district = ""
         poi = None
         if acc is None or acc <= self.POI_MAX_ACC_M:
-            poi = (osm or {}).get("poi") or (self.geonames_poi(lat, lon, cc) if cc else None)
-            if poi and (osm or {}).get("poi") and (osm or {}).get("poi_wd"):  # POI senza name:it: etichetta Wikidata
+            poi = (osm or {}).get("poi") or None
+            if poi and (osm or {}).get("poi_wd"):  # POI OSM senza name:it: etichetta italiana di Wikidata
                 poi = self.wikidata_label_it(osm["poi_wd"]) or poi
+            elif not poi and cc:
+                # i nomi dei POI GeoNames sono spesso in inglese: si cerca l'etichetta italiana su Wikidata
+                gp = self.geonames_poi_info(lat, lon, cc)
+                if gp:
+                    poi = gp[0]
+                    if not self.offline and gp[1] is not None:
+                        poi = self.wikidata_label_it(self.wikidata_qid_for_geonames(gp[1])) or poi
         if poi and (_same_name(poi, city_name) or _same_name(poi, district) or is_accommodation_name(poi)):
             poi = None
         place = f"{district}, {city_name}" if district else city_name
@@ -2818,6 +2864,14 @@ def _is_latin(s: Optional[str]) -> bool:
 
 
 _PLACE_TEXT_FIELDS = ("poi", "district", "subdivision", "city")
+OSM_REV_VERSION = 2  # 2 = v5.14.1: prima "it", nome locale prima dell'inglese per i POI
+
+
+def _raw_has_non_latin(data: Mapping[str, Any]) -> bool:
+    """True se la risposta Nominatim ha nomi (indirizzo o oggetto) non in caratteri latini."""
+    vals = [v for k, v in (data.get("address") or {}).items() if isinstance(v, str) and k not in ("postcode",)]
+    vals.append(str(data.get("name") or ""))
+    return any(not _is_latin(v) for v in vals)
 
 
 def _has_non_latin_fields(d: Mapping[str, Any]) -> bool:
@@ -2873,8 +2927,10 @@ def parse_nominatim_reverse(data: Mapping[str, Any], lat: Optional[float] = None
     typ = (data.get("type") or "").lower()
     nd = data.get("namedetails") or {}
     nm_it = str(nd.get("name:it") or "").strip()
-    nm = next((str(n).strip() for n in (nd.get("name:it"), data.get("name"), nd.get("name:en"), nd.get("int_name"),
-                                         nd.get("name:latin"), nd.get("name"))
+    # nome locale prima dell'inglese: in Italia e' gia' italiano ("Fortezza del Priamar", non "Priamar Fortress");
+    # all'estero l'etichetta italiana arriva poi da Wikidata (poi_wd)
+    nm = next((str(n).strip() for n in (nd.get("name:it"), nd.get("name"), data.get("name"), nd.get("name:en"),
+                                         nd.get("int_name"), nd.get("name:latin"))
                if n and str(n).strip() and _is_latin(str(n))), "")
     poi = ""
     if (nm and (cat in ("tourism", "natural", "historic", "leisure") or typ in TOURIST_OSM_TYPES)
