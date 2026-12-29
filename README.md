@@ -85,7 +85,7 @@ Servizio sempre attivo (Linux con systemd): `./install_systemd_service.sh` (serv
    basa su orizzonte, verticali e orizzontali insieme, compensa la prospettiva e nel dubbio non tocca la foto (per
    aggiornare un progetto esistente basta 🔄 Ri-analizza: la timeline e le correzioni fatte a mano restano). Editor non
    distruttivo dal manifest (`rotate_deg`, `straighten_deg`, `adj_auto`, `adj_shadows`, `adj_exposure`, `adj_contrast`,
-   `adj_saturation`, `adj_temperature`), Ken Burns con easing e safe-frame sui volti; le foto orizzontali e quadrate
+   `adj_saturation`, `adj_temperature`, `adj_skin`), Ken Burns con easing e safe-frame sui volti; le foto orizzontali e quadrate
    (4:3, 3:2, 1:1) sono ritagliate a riempire il 16:9 centrando sui volti, le verticali restano intere su sfondo
    `--vertical-bg dark|blur|black` (senza bordo).
 - Dettaglio dei luoghi nella fascia del video: `--place-detail localita|quartiere|citta|paese`
@@ -146,6 +146,9 @@ Tutte le opzioni: `python montaggio_vacanze.py --help`.
   la lista non viene toccata. Da riga di comando: `python montaggio_vacanze.py --refresh-manifest progetto.json`.
 - **Rotazione dei video** (v5.14): aprendo un video, **↺ Ruota -90°** / **↻ Ruota +90°** lo girano nella miniatura, nelle
   anteprime e nel video finale (`rotate_deg` nel manifest); il file originale non viene toccato, quindi ffmpeg non serve più.
+- **🙂 Ammorbidisci visi** (v5.16): cursore da 0 a 1 tra le regolazioni della foto (`adj_skin` nel manifest). Leviga rughe e pori
+  di tutti i visi, lasciando nitidi occhi, bocca, capelli e sfondo; vale nell'anteprima e nel video finale, il file originale
+  non cambia. I visi piccoli (sotto il 3% del lato lungo) non vengono toccati: se non ce n'è nessuno adatto, il pannello lo dice.
 - **🔄 Ri-analizza** (v5.15) rilegge tutti i media e aggiorna i nomi dei luoghi **senza toccare il montaggio**: selezione, durate,
   ordine, mappe, note e correzioni restano. Nelle mappe cambia solo il nome della città, se è stato corretto; le etichette
   scritte a mano non cambiano mai, e senza rete restano i nomi già presenti. I file nuovi, rinominati o tolti sono trattati

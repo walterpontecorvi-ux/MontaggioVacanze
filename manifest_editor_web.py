@@ -578,7 +578,7 @@ class ManifestHandler(BaseHTTPRequestHandler):
         routes = {"/": self.page_index, "/index.html": self.page_index, "/api/manifests": self.api_manifests,
                   "/api/manifest": self.api_manifest_get, "/api/browse": self.api_browse, "/api/check-output": self.api_check_output,
                   "/api/mp3-duration": self.api_mp3_duration, "/api/thumb": self.api_thumb, "/api/video": self.api_video,
-                  "/api/job": self.api_job, "/api/info": self.api_info, "/api/camera": self.api_camera,
+                  "/api/job": self.api_job, "/api/info": self.api_info, "/api/camera": self.api_camera, "/api/faces": self.api_faces,
                   "/api/map-preview": self.api_map_preview,
                   "/api/workdir": self.api_workdir_get, "/api/media-roots": self.api_media_roots_get}
         fn = routes.get(u.path)
@@ -978,6 +978,16 @@ class ManifestHandler(BaseHTTPRequestHandler):
                     "crossfade": mv.MUSIC_CROSSFADE, "trim_note": "stima prima della rimozione dei silenzi"})
 
     # ---- media -------------------------------------------------------------------
+    def api_faces(self, q) -> None:
+        """Quanti visi tocca il cursore "Ammorbidisci visi" nella foto con le regolazioni date (None = rilevatore assente)."""
+        assert self.thumbs is not None
+        p = Path(q.get("path", [""])[0])
+        if not p.is_file() or p.suffix.lower() not in mv.PHOTO_EXTS | mv.RAW_EXTS:
+            return self._err("File non trovato", 404)
+        geometry = {**(parse_edits(q) or {}), "adj_skin": 0.0}
+        out, _fc, _fb = mv.apply_photo_edits_and_enhance(self.thumbs.base_image(p, 1600), geometry)
+        self._json({"faces": len(mv.find_faces_to_soften(out)) if mv.face_finder().available else None})
+
     def api_camera(self, q) -> None:
         """Marca/modello della fotocamera (per i manifest creati prima che il campo device esistesse)."""
         p = Path(q.get("path", [""])[0])
@@ -1503,6 +1513,7 @@ header .render{margin-left:auto}
       <div class="row"><button id="e-auto">✨ Migliora (Auto)</button><button id="e-orig" title="Tieni premuto per confrontare">👁 Originale</button></div>
       <label class="chk mute"><input type="checkbox" id="e-noauto"> Nessun ritocco automatico</label>
       <div id="sliders"></div>
+      <div class="mute" id="e-faces" style="font-size:12px"></div>
       <div class="row"><button id="e-reset">🔄 Ripristina foto originale</button></div>
       <div class="mute" style="font-size:12px">Doppio clic su un cursore per azzerarlo. Tastiera: ← → naviga, Spazio includi/escludi, Esc chiudi. Su tablet: scorri col dito sulla foto per passare alla successiva.</div>
      </div>
@@ -1539,8 +1550,8 @@ function TD(s){
 })();
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const S={name:null,data:null,filter:"all",search:"",dirty:false,saveTimer:null,job:{since:0,poll:null},lb:{idx:-1,list:[]},mp3total:0,info:{}};
-const SLIDERS=[["straighten_deg",T("📐 Raddrizza"),-15,15,0.1,"°"],["adj_shadows",T("🌘 Ombre"),-0.5,1.0,0.01,""],["adj_exposure",T("☀ Esposizione"),-1,1,0.01,""],["adj_contrast",T("◐ Contrasto"),-1,1,0.01,""],["adj_saturation",T("🌈 Saturazione"),-1,1,0.01,""],["adj_temperature",T("🌡 Temperatura"),-1,1,0.01,""]];
-const EDIT_KEYS=["rotate_deg","straighten_deg","adj_auto","adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature"];
+const SLIDERS=[["straighten_deg",T("📐 Raddrizza"),-15,15,0.1,"°"],["adj_shadows",T("🌘 Ombre"),-0.5,1.0,0.01,""],["adj_exposure",T("☀ Esposizione"),-1,1,0.01,""],["adj_contrast",T("◐ Contrasto"),-1,1,0.01,""],["adj_saturation",T("🌈 Saturazione"),-1,1,0.01,""],["adj_temperature",T("🌡 Temperatura"),-1,1,0.01,""],["adj_skin",T("🙂 Ammorbidisci visi"),0,1,0.01,""]];
+const EDIT_KEYS=["rotate_deg","straighten_deg","adj_auto","adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature","adj_skin"];
 
 function toast(msg,ms=2600){const t=$("#toast");t.textContent=msg;t.style.display="block";clearTimeout(t._h);t._h=setTimeout(()=>t.style.display="none",ms);}
 async function api(path,opts){const r=await fetch(path,opts);const ct=r.headers.get("content-type")||"";const j=ct.includes("json")?await r.json():null;if(!r.ok||(j&&j.ok===false))throw new Error((j&&TD(j.error))||("HTTP "+r.status));return j;}
@@ -1701,7 +1712,7 @@ $("#btn-fit").onclick=()=>{
 
 // ---------- griglia ----------
 const hasCrop=e=>Array.isArray(e.crop_rect)&&e.crop_rect.length===4;
-const isEdited=e=>e.rotate_deg||hasCrop(e)||Math.abs(e.straighten_deg-(e.auto_tilt_deg||0))>0.01||e.adj_auto===true||e.adj_auto===false||["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature"].some(k=>Math.abs(+e[k]||0)>0.001)||(e.user_edits||[]).length>0;
+const isEdited=e=>e.rotate_deg||hasCrop(e)||Math.abs(e.straighten_deg-(e.auto_tilt_deg||0))>0.01||e.adj_auto===true||e.adj_auto===false||["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature","adj_skin"].some(k=>Math.abs(+e[k]||0)>0.001)||(e.user_edits||[]).length>0;
 function placeHtml(e){if(!e.city_name)return"";const t=(e.district?e.district+", ":"")+e.city_name;
   if(e.location_source==="dedotto_tempo")return `<span title="${T("Luogo dedotto da un altro media vicino nel tempo (questo file non ha GPS)")}">≈ ${esc(t)}</span>`;
   return `<span title="${esc([e.subdivision,e.device,e.gps_accuracy_m?T`precisione GPS ±${Math.round(e.gps_accuracy_m)} m`:""].filter(Boolean).join(" • "))}">${esc(t)}</span>`;}
@@ -1848,7 +1859,7 @@ $("#mp-del").onclick=()=>{
 function buildSliders(){
   $("#sliders").innerHTML=SLIDERS.map(([k,l,mn,mx,st,u])=>`<div class="sl"><div class="h"><span>${l}</span><span id="v-${k}"></span></div><input type="range" id="s-${k}" min="${mn}" max="${mx}" step="${st}" data-k="${k}"></div>`).join("");
   SLIDERS.forEach(([k,,,,,u])=>{const s=$("#s-"+k);
-    s.addEventListener("input",()=>{const e=curLB();if(!e)return;e[k]=+s.value;addEdit(e,k);$("#v-"+k).textContent=(+s.value).toFixed(k==="straighten_deg"?1:2)+u;lbPreviewSoon();markDirty();});
+    s.addEventListener("input",()=>{const e=curLB();if(!e)return;e[k]=+s.value;addEdit(e,k);$("#v-"+k).textContent=(+s.value).toFixed(k==="straighten_deg"?1:2)+u;lbPreviewSoon();markDirty();if(k==="adj_skin")syncFaces(e);});
     s.addEventListener("dblclick",()=>{const e=curLB();if(!e)return;e[k]=0;addEdit(e,k);syncLB();lbPreviewSoon();markDirty();});});
 }
 const curLB=()=>S.lb.list[S.lb.idx];
@@ -1891,8 +1902,17 @@ function syncLB(){
   syncTime(e);
   if(e.kind!=="photo")return;
   SLIDERS.forEach(([k,,,,,u])=>{$("#s-"+k).value=+e[k]||0;$("#v-"+k).textContent=(+e[k]||0).toFixed(k==="straighten_deg"?1:2)+u;});
+  syncFaces(e);
   $("#e-cropinfo").textContent=hasCrop(e)?T("ritaglio attivo"):"";$("#e-crop").classList.toggle("pri",hasCrop(e));
   $("#e-auto").classList.toggle("pri",e.adj_auto===true);$("#e-noauto").checked=e.adj_auto===false;
+}
+// il cursore dei visi non fa nulla se nella foto non ce ne sono di abbastanza grandi: meglio dirlo
+function syncFaces(e){
+  const box=$("#e-faces");clearTimeout(S._fc);box.textContent="";if(!(+e.adj_skin>0))return;
+  const key=[e.path,e.file_mtime,e.rotate_deg,e.straighten_deg,e.crop_rect].join("|");
+  const show=n=>{box.textContent=n===null?T("Rilevatore di visi non disponibile: serve internet la prima volta."):n?"":T("Nessun viso abbastanza grande da ammorbidire in questa foto.");};
+  if(S._faces&&S._faces.key===key)return show(S._faces.n);
+  S._fc=setTimeout(()=>api("/api/faces?path="+encodeURIComponent(e.path)+editQuery(e)).then(j=>{S._faces={key,n:j.faces};if(curLB()===e&&+e.adj_skin>0)show(j.faces);}).catch(()=>{}),300);
 }
 function lbPreviewSoon(){clearTimeout(S._lp);S._lp=setTimeout(()=>{const e=curLB();const img=$("#lb-img");if(!e||!img)return;$("#lb-spin").style.display="block";img.src=thumbUrl(e,1600)+(S.crop?"&nocrop=1":"");},140);}
 function lbEdit(fn){const e=curLB();if(!e||e.kind!=="photo")return;fn(e);syncLB();lbPreviewSoon();markDirty();}
@@ -1901,7 +1921,7 @@ $("#e-rl").onclick=()=>lbEdit(e=>{e.rotate_deg=((+e.rotate_deg||0)+270)%360;addE
 $("#e-rr").onclick=()=>lbEdit(e=>{e.rotate_deg=((+e.rotate_deg||0)+90)%360;addEdit(e,"rotate_deg");dropCropOnRotate(e);});
 $("#e-auto").onclick=()=>lbEdit(e=>{e.adj_auto=e.adj_auto===true?null:true;addEdit(e,"adj_auto");});
 $("#e-noauto").onchange=ev=>lbEdit(e=>{e.adj_auto=ev.target.checked?false:null;addEdit(e,"adj_auto");});
-$("#e-reset").onclick=()=>lbEdit(e=>{e.rotate_deg=0;e.straighten_deg=0;e.adj_auto=null;["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature"].forEach(k=>e[k]=0);EDIT_KEYS.forEach(k=>addEdit(e,k));e.crop_rect=null;addEdit(e,"crop_rect");});
+$("#e-reset").onclick=()=>lbEdit(e=>{e.rotate_deg=0;e.straighten_deg=0;e.adj_auto=null;["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature","adj_skin"].forEach(k=>e[k]=0);EDIT_KEYS.forEach(k=>addEdit(e,k));e.crop_rect=null;addEdit(e,"crop_rect");});
 const origBtn=$("#e-orig");
 const showOrig=on=>{const e=curLB(),img=$("#lb-img");if(e&&img)img.src=thumbUrl(e,1600,on);};
 origBtn.addEventListener("mousedown",()=>showOrig(true));origBtn.addEventListener("touchstart",ev=>{ev.preventDefault();showOrig(true);});
