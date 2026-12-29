@@ -86,7 +86,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.15.0"
+APP_VERSION = "5.16.0"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -1103,7 +1103,7 @@ def ellipsize(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
 #  Modello dati
 # =============================================================================
 EDIT_FIELDS = ("rotate_deg", "straighten_deg", "adj_auto", "adj_shadows", "adj_exposure",
-               "adj_contrast", "adj_saturation", "adj_temperature", "crop_rect")
+               "adj_contrast", "adj_saturation", "adj_temperature", "adj_skin", "crop_rect")
 
 
 def normalize_crop_rect(v: Any) -> Optional[List[float]]:
@@ -1213,6 +1213,7 @@ class TimelineEntry:
     adj_contrast: float = 0.0
     adj_saturation: float = 0.0
     adj_temperature: float = 0.0
+    adj_skin: float = 0.0  # ammorbidisce la pelle dei visi, 0..1
     crop_rect: Optional[List[float]] = None  # ritaglio manuale [x, y, w, h] normalizzato, dopo rotazione/raddrizzamento
     # mappe
     map_from: Optional[Dict[str, Any]] = None
@@ -1256,12 +1257,13 @@ class TimelineEntry:
         e.rotate_deg = int(e.rotate_deg or 0) % 360
         if e.rotate_deg not in (0, 90, 180, 270):
             e.rotate_deg = int(round(e.rotate_deg / 90.0)) * 90 % 360
-        for k in ("straighten_deg", "adj_shadows", "adj_exposure", "adj_contrast", "adj_saturation", "adj_temperature", "duration"):
+        for k in ("straighten_deg", "adj_shadows", "adj_exposure", "adj_contrast", "adj_saturation", "adj_temperature", "adj_skin", "duration"):
             try:
                 setattr(e, k, float(getattr(e, k) or 0.0))
             except (TypeError, ValueError):
                 setattr(e, k, 0.0)
         e.adj_shadows = float(np.clip(e.adj_shadows, -0.5, 1.0))
+        e.adj_skin = float(np.clip(e.adj_skin, 0.0, 1.0))
         for k in ("adj_exposure", "adj_contrast", "adj_saturation", "adj_temperature"):
             setattr(e, k, float(np.clip(getattr(e, k), -1.0, 1.0)))
         e.straighten_deg = float(np.clip(e.straighten_deg, -15.0, 15.0))
@@ -1596,12 +1598,116 @@ def apply_shadows_curve(f: np.ndarray, amount: float) -> np.ndarray:
     return np.clip(f + (new_l - lum)[..., None], 0.0, 1.0)
 
 
+_FACE_FINDER: Optional["YuNetSmileFaceDetector"] = None
+_FACE_FINDER_LOCK = threading.Lock()
+SKIN_MIN_FACE = 0.03  # visi piu' stretti del 3% del lato lungo: non si toccano, perderebbero solo dettaglio
+
+
+def face_finder(offline: bool = False) -> "YuNetSmileFaceDetector":
+    """Rilevatore di volti condiviso (render e web app), creato al primo uso."""
+    global _FACE_FINDER
+    with _FACE_FINDER_LOCK:
+        # se mancava il modello si riprova quando un'analisi lo ha scaricato, senza riavviare la web app
+        if _FACE_FINDER is None or (not _FACE_FINDER.available and (MODELS_DIR / YUNET_FILE).exists()):
+            _FACE_FINDER = YuNetSmileFaceDetector(MODELS_DIR, offline)
+        return _FACE_FINDER
+
+
+def find_faces_to_soften(img: np.ndarray) -> List[Dict[str, Any]]:
+    """Volti abbastanza grandi da ammorbidire, cercati a risoluzione doppia rispetto all'analisi."""
+    h, w = img.shape[:2]
+    finder = face_finder()
+    if not finder.available:
+        return []
+    return [f for f in finder.detect(img, max_side=1280, min_area=0.0) if f["box"][2] * w >= SKIN_MIN_FACE * max(h, w)]
+
+
+def _soften_face(roi: np.ndarray, face_w: float, pts: np.ndarray, center: Tuple[float, float], size: Tuple[float, float],
+                 amount: float) -> np.ndarray:
+    """Ammorbidisce la pelle di un volto. roi RGB uint8, pts = occhio, occhio, naso, bocca, bocca (pixel della roi)."""
+    h, w = roi.shape[:2]
+    # dimensione di lavoro fissa: stesso aspetto nell'anteprima e nel video, a qualunque risoluzione
+    k = min(1.0, 320.0 / face_w)
+    small = cv2.resize(roi, (max(2, round(w * k)), max(2, round(h * k))), interpolation=cv2.INTER_AREA) if k < 1 else roi
+    sh, sw = small.shape[:2]
+    fw, p = face_w * k, pts * k
+    (cx, cy), (bw, bh) = (center[0] * k, center[1] * k), (size[0] * k, size[1] * k)
+    eye_a, eye_b, nose, mouth_a, mouth_b = p
+    eyes, mouth = (eye_a + eye_b) / 2, (mouth_a + mouth_b) / 2
+    down = mouth - eyes
+    angle = math.degrees(math.atan2(-down[0], down[1])) if np.hypot(*down) > 1 else 0.0
+    rad = math.radians(angle)
+    ux, uy = np.array([math.cos(rad), math.sin(rad)]), np.array([-math.sin(rad), math.cos(rad)])
+
+    def ellipse(c, ax: float, ay: float, value: float, mask: np.ndarray) -> None:
+        cv2.ellipse(mask, (int(round(c[0])), int(round(c[1]))), (max(1, int(ax)), max(1, int(ay))), angle, 0, 360, value, -1)
+
+    # forma del viso meno occhi, sopracciglia, narici e bocca
+    shape = np.zeros((sh, sw), np.float32)
+    ellipse((cx, cy), bw * 0.56, bh * 0.56, 1.0, shape)
+    shape = cv2.GaussianBlur(shape, (0, 0), max(0.8, fw * 0.05))
+    keep = np.zeros((sh, sw), np.float32)
+    for e in (eye_a, eye_b):
+        ellipse(e, fw * 0.16, fw * 0.085, 1.0, keep)
+        ellipse(e - uy * fw * 0.13, fw * 0.19, fw * 0.06, 1.0, keep)
+    ellipse(nose + uy * fw * 0.05, fw * 0.12, fw * 0.05, 1.0, keep)
+    ellipse(mouth, max(np.linalg.norm(mouth_b - mouth_a) * 0.62, fw * 0.16), fw * 0.13, 1.0, keep)
+    keep = cv2.GaussianBlur(keep, (0, 0), max(0.6, fw * 0.02))
+
+    # colore della pelle di questa persona, preso dalle guance: barba, capelli, occhiali e sfondo restano fuori
+    lab = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_RGB2LAB), (0, 0), max(0.6, fw * 0.012)).astype(np.float32)
+    cheeks = np.zeros((sh, sw), np.float32)
+    for m, e in ((mouth_a, eye_a), (mouth_b, eye_b)):
+        ellipse(e * 0.5 + m * 0.5, fw * 0.08, fw * 0.08, 1.0, cheeks)
+    sel = lab[(cheeks > 0) & (keep < 0.5)]
+    if len(sel) < 5:
+        return roi
+    med = np.median(sel, axis=0)
+    spread = np.maximum(np.median(np.abs(sel - med), axis=0) * 1.5, (30.0, 7.0, 7.0))
+    dist = np.sqrt((((lab - med) / spread) ** 2).sum(axis=2))
+    skin = np.clip((3.0 - dist) / 1.2, 0.0, 1.0)
+    mask = cv2.GaussianBlur(shape * skin * (1.0 - keep), (0, 0), max(0.6, fw * 0.012))
+
+    smooth = small
+    for _ in range(2):
+        smooth = cv2.bilateralFilter(smooth, 0, 18.0 + 22.0 * amount, max(1.0, fw * 0.022))
+    # due correzioni: macchie e rughe (bassa risoluzione) e pori (il dettaglio perso rimpicciolendo)
+    a = 0.9 * min(1.0, amount * 1.15)
+    delta = smooth.astype(np.float32) - small.astype(np.float32)
+    f = roi.astype(np.float32)
+    if k < 1:
+        delta = cv2.resize(delta, (w, h), interpolation=cv2.INTER_LINEAR)
+        mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
+        delta += 0.8 * (cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32) - f)
+    return np.clip(f + delta * (mask * a)[..., None] + 0.5, 0, 255).astype(np.uint8)
+
+
+def soften_faces(img: np.ndarray, amount: float) -> np.ndarray:
+    """Leviga la pelle dei visi (0 = niente, 1 = massimo) lasciando nitidi occhi, bocca, capelli e sfondo."""
+    amount = float(np.clip(amount, 0.0, 1.0))
+    if amount < 0.005:
+        return img
+    h, w = img.shape[:2]
+    out = img
+    for face in find_faces_to_soften(img):
+        x, y, bw, bh = [v * s for v, s in zip(face["box"], (w, h, w, h))]
+        mx, my = bw * 0.35, bh * 0.35
+        x0, y0, x1, y1 = int(max(0, x - mx)), int(max(0, y - my)), int(min(w, x + bw + mx)), int(min(h, y + bh + my))
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            continue
+        if out is img:
+            out = img.copy()
+        pts = np.array(face["points"], np.float64) * (w, h) - (x0, y0)
+        out[y0:y1, x0:x1] = _soften_face(out[y0:y1, x0:x1], bw, pts, (x + bw / 2 - x0, y + bh / 2 - y0), (bw, bh), amount)
+    return out
+
+
 def apply_photo_edits_and_enhance(img: np.ndarray, edits: Any = None, face_center=None, face_box=None,
                                   is_v1: Optional[bool] = None, straighten: bool = True, crop: bool = True):
     """Applica in modo non distruttivo i parametri del manifest (stesso codice per render e web app).
 
     Ordine: rotate_deg (90/180/270 + coordinate volti) -> straighten_deg (ritaglio sicuro) ->
-    crop_rect (ritaglio manuale) -> miglioramento automatico (adj_auto) -> ombre -> esposizione -> contrasto -> saturazione -> temperatura.
+    crop_rect (ritaglio manuale) -> adj_skin (pelle dei visi) -> miglioramento automatico (adj_auto) -> ombre -> esposizione -> contrasto -> saturazione -> temperatura.
     Ritorna (immagine RGB uint8, face_center, face_box) con coordinate normalizzate aggiornate.
     """
     if is_v1 is None:
@@ -1617,6 +1723,7 @@ def apply_photo_edits_and_enhance(img: np.ndarray, edits: Any = None, face_cente
         out, fc, fb = rotate_and_crop_safe(out, st, fc, fb, return_coords=True)
     if crop:
         out, fc, fb = crop_normalized(out, _get_edit(edits, "crop_rect", None), fc, fb)
+    out = soften_faces(out, float(_get_edit(edits, "adj_skin", 0.0) or 0.0))
 
     auto = _get_edit(edits, "adj_auto", None)
     sh = float(_get_edit(edits, "adj_shadows", 0.0) or 0.0)
@@ -2957,6 +3064,7 @@ def parse_nominatim_reverse(data: Mapping[str, Any], lat: Optional[float] = None
 # =============================================================================
 #  Analisi AI: visi sorridenti (YuNet), animali (MobileNetV2), qualita'
 # =============================================================================
+YUNET_FILE = "face_detection_yunet_2023mar.onnx"
 YUNET_URLS = [
     "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
     "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
@@ -2982,7 +3090,7 @@ class YuNetSmileFaceDetector:
         self.haar_face = None
         self.haar_smile = None
         self._lock = threading.Lock()
-        model = Path(models_dir) / "face_detection_yunet_2023mar.onnx"
+        model = Path(models_dir) / YUNET_FILE
         if hasattr(cv2, "FaceDetectorYN"):
             if model.exists() or (not offline and download_file(YUNET_URLS, model, min_bytes=50000)):
                 try:
@@ -3043,10 +3151,11 @@ class YuNetSmileFaceDetector:
             s_teeth = 0.0
         return float(np.clip(0.45 * s_width + 0.30 * s_rise + 0.25 * s_teeth, 0, 1))
 
-    def detect(self, img: np.ndarray) -> List[Dict[str, Any]]:
-        """Ritorna i volti: box normalizzato, centro, score, smile."""
+    def detect(self, img: np.ndarray, max_side: int = 640, min_area: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Ritorna i volti: box normalizzato, centro, score, smile, points (occhi, naso, angoli della bocca)."""
+        min_area = self.MIN_AREA_FRAC if min_area is None else min_area
         h, w = img.shape[:2]
-        scale = 640.0 / max(h, w) if max(h, w) > 640 else 1.0
+        scale = float(max_side) / max(h, w) if max(h, w) > max_side else 1.0
         small = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA) if scale != 1 else img
         sh, sw = small.shape[:2]
         faces_out: List[Dict[str, Any]] = []
@@ -3058,21 +3167,24 @@ class YuNetSmileFaceDetector:
             if faces is not None:
                 for f in np.asarray(faces).reshape(-1, 15):
                     x, y, fw, fh = [float(v) for v in f[:4]]
-                    if fw * fh < self.MIN_AREA_FRAC * sw * sh:
+                    if fw * fh < min_area * sw * sh:
                         continue
                     faces_out.append({"box": [x / sw, y / sh, fw / sw, fh / sh], "score": float(f[14]),
-                                      "smile": self.smile_from_landmarks(f, small)})
+                                      "smile": self.smile_from_landmarks(f, small),
+                                      "points": [[float(f[i]) / sw, float(f[i + 1]) / sh] for i in range(4, 14, 2)]})
         elif self.haar_face is not None:
             gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
             for (x, y, fw, fh) in self.haar_face.detectMultiScale(gray, 1.1, 5, minSize=(24, 24)):
-                if fw * fh < self.MIN_AREA_FRAC * sw * sh:
+                if fw * fh < min_area * sw * sh:
                     continue
                 smile = 0.0
                 if self.haar_smile is not None:
                     roi = gray[y + fh // 2:y + fh, x:x + fw]
                     sm = self.haar_smile.detectMultiScale(roi, 1.7, 20, minSize=(max(8, fw // 5), max(6, fh // 10)))
                     smile = 0.8 if len(sm) else 0.0
-                faces_out.append({"box": [x / sw, y / sh, fw / sw, fh / sh], "score": 0.8, "smile": smile})
+                faces_out.append({"box": [x / sw, y / sh, fw / sw, fh / sh], "score": 0.8, "smile": smile,
+                                  "points": [[(x + fw * px) / sw, (y + fh * py) / sh] for px, py in  # posizioni tipiche
+                                             ((0.3, 0.38), (0.7, 0.38), (0.5, 0.58), (0.35, 0.78), (0.65, 0.78))]})
         for fo in faces_out:
             b = fo["box"]
             fo["center"] = [b[0] + b[2] / 2.0, b[1] + b[3] / 2.0]
@@ -5622,6 +5734,8 @@ def build_segments(entries: Sequence[TimelineEntry], args: argparse.Namespace, W
         e.display_place = place_label(e, detail)  # solo per il render, non finisce nel manifest
     opts = {"min_photo_dur": args.min_photo_dur, "max_photo_dur": args.max_photo_dur, "vertical_bg": args.vertical_bg,
             "vertical_crop": args.vertical_crop, "straighten": True}
+    if any(e.include and e.kind == "photo" and e.adj_skin > 0 for e in entries) and not face_finder(args.offline).available:
+        LOG.warning("Visi non ammorbiditi: manca il rilevatore di volti")
     overlay = OverlayCache(W, H)
     pool = VideoReaderPool(2)
     segs: List[Segment] = []
