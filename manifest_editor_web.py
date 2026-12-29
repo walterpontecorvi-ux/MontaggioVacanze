@@ -1285,9 +1285,30 @@ header .render{margin-left:auto}
 #lb-time{border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:6px}
 #lb-time .row{margin:0;flex-wrap:wrap;gap:6px}
 #t-dt{color:inherit;color-scheme:dark}
-#t-devs table{width:100%;border-collapse:collapse;font-size:13px}
-#t-devs td,#t-devs th{padding:5px 6px;border-bottom:1px solid #262a33;text-align:left}
-#t-devs input{width:110px}
+#m-time .box{max-width:940px}
+#m-time h3{font-size:13.5px;margin:14px 0 6px;color:#dfe3ec}
+#m-time input[type=datetime-local]{color:inherit;color-scheme:dark}
+.tr{display:grid;grid-template-columns:minmax(0,1fr) auto 70px 92px;gap:8px;align-items:center;padding:6px 4px;border-bottom:1px solid #262a33;font-size:13px}
+.tr.per{padding-left:22px}
+.tr>button{justify-self:end}
+.tr .p,.tr .c{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.tr .c input{width:92px}
+.tr input.err{border-color:var(--bad)}
+.tr .n{text-align:right;color:var(--mute)}
+#t-pick{margin-top:10px;padding:10px;border:1px solid var(--acc);border-radius:10px;background:var(--panel2)}
+#t-strip{display:flex;gap:6px;overflow-x:auto;padding:6px 0}
+#t-strip button{flex:0 0 auto;padding:3px;font-size:11.5px;text-align:center}
+#t-strip button.on{border-color:var(--acc);background:#24324a}
+#t-strip img{display:block;width:104px;height:70px;object-fit:cover;border-radius:5px;margin-bottom:2px;background:#0c0d10}
+#t-big{max-width:min(340px,100%);max-height:220px;border-radius:8px}
+#t-prevw{max-height:300px;overflow:auto}
+.tp{display:grid;grid-template-columns:54px minmax(0,1.1fr) minmax(0,1fr);gap:10px;align-items:center;padding:3px 6px;font-size:12.5px;border-left:3px solid transparent;color:var(--mute)}
+.tp.ch{border-left-color:var(--acc);background:#1f2736;color:var(--text)}
+.tp img{width:54px;height:36px;object-fit:cover;border-radius:4px;background:#0c0d10;display:block}
+.tp div{overflow:hidden;text-overflow:ellipsis}
+.tp.gap{display:block;text-align:center;padding:0}
+.twarn{color:#ffd77a;font-size:13px;margin:4px 0}
+@media (max-width:700px){.tr{grid-template-columns:1fr auto auto}.tr .p{grid-column:1/-1}}
 #m-proj .box{max-width:860px}
 .plist{display:flex;flex-direction:column;gap:6px;max-height:46vh;overflow:auto;margin-top:8px}
 .pitem{display:flex;gap:12px;align-items:center;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 12px;cursor:pointer}
@@ -1440,12 +1461,15 @@ header .render{margin-left:auto}
   <div class="acts"><button onclick="closeModal('m-over')">Annulla</button><button id="o-v2">Usa _v2.mp4</button><button class="bad" id="o-over">Sovrascrivi</button></div>
 </div></div>
 
-<div class="modal" id="m-time"><div class="box" style="max-width:720px">
+<div class="modal" id="m-time"><div class="box">
   <h2>🕒 Correggi l'orologio delle fotocamere</h2>
-  <p class="mute" style="margin-top:0">Se una fotocamera aveva data o ora sbagliata, scrivi di quanto spostare <b>tutti</b> i suoi file, ad esempio <code>+1h</code>, <code>-2h30m</code>, <code>+0:42</code> o <code>+1d</code> (vuoto = nessuna correzione). La timeline viene poi riordinata. I file originali non vengono toccati.
-  In alternativa apri una foto di quella fotocamera, scrivi l'ora giusta e premi «Tutta la fotocamera».</p>
-  <div id="t-devs"></div>
-  <div class="acts"><button onclick="closeModal('m-time')">Chiudi</button><button class="pri" id="t-devs-apply">Applica e riordina</button></div>
+  <p class="mute" style="margin-top:0">Scrivi di quanto spostare gli orari, ad esempio <code>+1h</code>, <code>-2h30m</code>, <code>+0:42</code> o <code>+1d</code>, per tutto il viaggio oppure solo per un periodo. Il periodo si riferisce all'orario originale della fotocamera e, dove c'è, vale al posto della correzione di tutto il viaggio. I file originali non vengono toccati.</p>
+  <div id="t-rows"></div>
+  <div id="t-pick" style="display:none"></div>
+  <h3>👁 Anteprima</h3>
+  <div id="t-sum"></div>
+  <div id="t-prevw"></div>
+  <div class="acts"><button onclick="closeModal('m-time')">Annulla</button><button class="pri" id="t-devs-apply">Applica e riordina</button></div>
 </div></div>
 
 <div class="modal" id="m-filter"><div class="box" style="max-width:760px">
@@ -1475,7 +1499,7 @@ header .render{margin-left:auto}
     <div id="lb-time">
       <div class="row"><b>🕒 Data e ora</b><span class="mute" id="t-pos" style="font-size:12px"></span></div>
       <div class="row"><input type="datetime-local" step="1" id="t-dt" class="grow"></div>
-      <div class="row"><button id="t-one" title="Imposta questo orario solo per questo file">Solo questo file</button><button id="t-dev" class="pri" title="Sposta di quanto serve TUTTI i file della stessa fotocamera (orologio della fotocamera sbagliato)">Tutta la fotocamera</button></div>
+      <div class="row"><button id="t-one" title="Imposta questo orario solo per questo file">Solo questo file</button><button id="t-dev" class="pri" title="Sposta di quanto serve TUTTI i file della stessa fotocamera (orologio della fotocamera sbagliato)">Tutta la fotocamera</button><button id="t-per" title="Sposta solo i file che questa fotocamera ha scattato in un giorno o in un intervallo di tempo">Questa fotocamera, in un periodo…</button></div>
       <div class="row"><button id="t-prev" title="Sposta questo file prima del precedente nella timeline">⇠ Sposta prima</button><button id="t-next" title="Sposta questo file dopo il successivo nella timeline">Sposta dopo ⇢</button></div>
       <div class="row"><button id="t-reset" style="display:none">↩ Annulla orario di questo file</button><button id="t-devreset" style="display:none"></button></div>
       <div class="mute" id="t-note" style="font-size:12px"></div>
@@ -2016,6 +2040,7 @@ window.addEventListener("resize",()=>{if(S.crop)layoutCrop();});
 
 document.addEventListener("keydown",ev=>{
   if(!$("#lightbox").classList.contains("show")){if(ev.key==="Escape")document.querySelectorAll(".modal.show").forEach(m=>m.classList.remove("show"));return;}
+  if($("#m-time").classList.contains("show")){if(ev.key==="Escape")closeModal("m-time");return;}  // aperta sopra la foto
   if(ev.target.tagName==="INPUT"&&["text","datetime-local","number"].includes(ev.target.type))return;
   if(ev.target.tagName==="SELECT"||ev.target.tagName==="SUMMARY")return;
   if(S.crop){if(ev.key==="Escape"){ev.preventDefault();endCrop(false);}else if(ev.key==="Enter"){ev.preventDefault();endCrop(true);}return;}
@@ -2042,12 +2067,21 @@ function parseOffset(v){
 }
 function fmtOffset(sec){sec=Math.round(+sec||0);if(!sec)return"";const sg=sec<0?"-":"+";let a=Math.abs(sec);const d=Math.floor(a/86400);a%=86400;const h=Math.floor(a/3600);a%=3600;const m=Math.floor(a/60),x=a%60;
   return sg+(d?d+"d":"")+(h?h+"h":"")+(m?m+"m":"")+(x?x+"s":"");}
-const devOffset=e=>{try{return parseOffset((S.data.time_offsets||{})[devKey(e)]);}catch(_){return 0;}};
-const timeCorrected=e=>e.kind!=="map"&&(!!e.timestamp_manual||!!devOffset(e));
+// correzione che vale per un file: l'ultimo periodo (time_ranges) che ne contiene l'orario originale, altrimenti tutta la fotocamera
+const inRange=(r,dev,t)=>!!t&&r.device===dev&&(!r.from||t>=fBound(r.from,false).slice(0,19))&&(!r.to||t<=fBound(r.to,true));
+function corrOf(e,offs,ranges){
+  offs=offs||S.data.time_offsets||{};ranges=ranges||S.data.time_ranges||[];const dev=devKey(e),t=isoNorm(e.timestamp_orig||e.timestamp);
+  const num=v=>{try{return parseOffset(v);}catch(_){return 0;}};
+  for(let i=ranges.length-1;i>=0;i--)if(inRange(ranges[i],dev,t))return{sec:num(ranges[i].offset),range:ranges[i]};
+  return{sec:num(offs[dev]),range:null};
+}
+const timeCorrected=e=>e.kind!=="map"&&(!!e.timestamp_manual||!!corrOf(e).sec);
+const fmtMin=v=>{const m=/^(\d{4})-(\d\d)-(\d\d)(?:T(\d\d:\d\d))?/.exec(v||"");return m?`${m[3]}/${m[2]}`+(m[4]?" "+m[4]:""):"…";};
+const rangeLabel=r=>r.from===r.to&&r.from.length===10?fmtMin(r.from):`${fmtMin(r.from)} – ${r.to.slice(0,10)===r.from.slice(0,10)&&r.to.length>10?r.to.slice(11,16):fmtMin(r.to)}`;
 function effTs(e){
   if(e.timestamp_orig===undefined||e.timestamp_orig===null)e.timestamp_orig=e.timestamp||null;
   if(e.timestamp_manual)return isoNorm(e.timestamp_manual);
-  const off=devOffset(e);return e.timestamp_orig&&off?isoAdd(e.timestamp_orig,off):e.timestamp_orig;
+  const off=corrOf(e).sec;return e.timestamp_orig&&off?isoAdd(e.timestamp_orig,off):e.timestamp_orig;
 }
 function applyTimes(){
   // ricalcola gli orari effettivi e riordina; le mappe restano prima dell'elemento che le seguiva
@@ -2071,23 +2105,27 @@ function syncTime(e){
   $("#t-dt").value=(e.timestamp||"").slice(0,19);
   $("#t-pos").textContent=i>=0?T`posizione ${i+1} di ${tl.length}`:"";
   $("#t-prev").disabled=i<=0;$("#t-next").disabled=i<0||i>=tl.length-1;
-  const off=devOffset(e),dev=devKey(e);
+  const {sec:off,range}=corrOf(e),dev=devKey(e);
   $("#t-reset").style.display=e.timestamp_manual?"":"none";
-  const dr=$("#t-devreset");dr.style.display=off?"":"none";dr.textContent=T`↩ Annulla correzione fotocamera (${fmtOffset(off)})`;
+  const dr=$("#t-devreset");dr.style.display=off||range?"":"none";
+  dr.textContent=range?T`↩ Annulla correzione del periodo ${rangeLabel(range)} (${fmtOffset(off)||"0"})`:T`↩ Annulla correzione fotocamera (${fmtOffset(off)})`;
   const n=[];if(e.timestamp_orig&&e.timestamp_orig!==e.timestamp)n.push(T("Originale: ")+e.timestamp_orig.replace("T"," "));
-  if(e.timestamp_manual)n.push(T("orario impostato a mano"));else if(off)n.push(T`correzione fotocamera ${fmtOffset(off)}`);
+  if(e.timestamp_manual)n.push(T("orario impostato a mano"));else if(range)n.push(T`correzione del periodo ${rangeLabel(range)}: ${fmtOffset(off)||"0"}`);else if(off)n.push(T`correzione fotocamera ${fmtOffset(off)}`);
   n.push("📷 "+TD(dev));$("#t-note").textContent=n.join(" • ");
 }
 $("#t-one").onclick=()=>{const e=curLB();if(!e)return;const v=isoNorm($("#t-dt").value);if(!v||isNaN(isoDate(v))){toast(T("Data/ora non valida"));return;}
   effTs(e);e.timestamp_manual=v;afterTimeChange(e,T("Orario aggiornato per questo file."));};
 $("#t-dev").onclick=()=>{const e=curLB();if(!e)return;const v=isoNorm($("#t-dt").value);if(!v||isNaN(isoDate(v))){toast(T("Data/ora non valida"));return;}
   effTs(e);if(!e.timestamp_orig){toast(T("Questo file non ha un orario originale: usa «Solo questo file»"));return;}
+  if(corrOf(e).range){toast(T("Questa foto è in un periodo già corretto: cambialo con «Questa fotocamera, in un periodo…»"),5000);return;}
   const dev=devKey(e),off=Math.round(isoDiff(v,e.timestamp_orig));S.data.time_offsets=S.data.time_offsets||{};
   if(off)S.data.time_offsets[dev]=off;else delete S.data.time_offsets[dev];e.timestamp_manual=null;
   const cnt=mediaTimeline().filter(x=>devKey(x)===dev).length;
   afterTimeChange(e,off?T`Spostati di ${fmtOffset(off)} i ${cnt} file di «${TD(dev)}».`:T`Nessuna correzione per «${TD(dev)}».`);};
 $("#t-reset").onclick=()=>{const e=curLB();if(!e)return;e.timestamp_manual=null;afterTimeChange(e,T("Ripristinato l'orario automatico del file."));};
-$("#t-devreset").onclick=()=>{const e=curLB();if(!e)return;const dev=devKey(e);if(S.data.time_offsets)delete S.data.time_offsets[dev];afterTimeChange(e,T`Annullata la correzione di «${TD(dev)}».`);};
+$("#t-devreset").onclick=()=>{const e=curLB();if(!e)return;const dev=devKey(e),{range}=corrOf(e);
+  if(range){S.data.time_ranges=S.data.time_ranges.filter(r=>r!==range);afterTimeChange(e,T`Annullata la correzione di «${TD(dev)}» nel periodo ${rangeLabel(range)}.`);return;}
+  if(S.data.time_offsets)delete S.data.time_offsets[dev];afterTimeChange(e,T`Annullata la correzione di «${TD(dev)}».`);};
 function moveBy(dir){
   const e=curLB();if(!e)return;applyTimes();const tl=mediaTimeline();const i=tl.indexOf(e);const j=i+dir;if(i<0||j<0||j>=tl.length)return;
   const nb=tl[j],far=tl[j+dir];let t;
@@ -2097,20 +2135,134 @@ function moveBy(dir){
   e.timestamp_manual=t;afterTimeChange(e,dir<0?T("Spostato prima."):T("Spostato dopo."));
 }
 $("#t-prev").onclick=()=>moveBy(-1);$("#t-next").onclick=()=>moveBy(1);
-$("#btn-times").onclick=()=>{
-  if(!S.data)return;const g=new Map();mediaTimeline().forEach(e=>{effTs(e);const k=devKey(e);if(!g.has(k))g.set(k,[]);g.get(k).push(e);});
-  const offs=S.data.time_offsets||{};const fmt=t=>t?t.replace("T"," ").slice(0,16):"–";
-  const rows=[...g.entries()].sort((a,b)=>b[1].length-a[1].length).map(([k,l])=>{const o=l.map(e=>e.timestamp_orig).filter(Boolean).sort();
-    let off=0;try{off=parseOffset(offs[k]);}catch(_){}
-    return `<tr><td>${esc(TD(k))}</td><td>${l.length}</td><td class="mute">${esc(fmt(o[0]))} → ${esc(fmt(o[o.length-1]))}</td><td><input type="text" data-dev="${esc(k)}" value="${esc(fmtOffset(off))}" placeholder="${T("es. +1h")}"></td></tr>`;}).join("");
-  $("#t-devs").innerHTML=`<table><tr><th>${T("Fotocamera / telefono")}</th><th>${T("File")}</th><th>${T("Orari originali")}</th><th>${T("Correzione")}</th></tr>${rows}</table>`;
-  openModal("m-time");
+// Finestra 🕒 Orari fotocamere: si lavora su una bozza (TM.rows), il progetto cambia solo con «Applica».
+// Riga: {dev, mode: "all" | "day" | "range", from, to, val}; from/to sono orari originali della fotocamera.
+const TM={rows:[],files:new Map(),pick:null,clear:null,all:false};
+const dayT=iso=>iso?`${iso.slice(8,10)}/${iso.slice(5,7)} ${iso.slice(11,19)}`:"–";
+const smallThumb=e=>`<img loading="lazy" alt="" src="${esc(thumbUrl(e,320))}">`;
+const tmDays=dev=>{const m=new Map();(TM.files.get(dev)||[]).forEach(e=>{const d=(e.timestamp_orig||"").slice(0,10);if(d)m.set(d,(m.get(d)||0)+1);});return [...m.entries()].sort();};
+const tmRange=r=>({device:r.dev,from:r.from,to:r.mode==="day"?r.from:r.to});
+const tmRowFiles=r=>(TM.files.get(r.dev)||[]).filter(e=>r.mode==="all"||((r.from||r.to)&&inRange(tmRange(r),r.dev,isoNorm(e.timestamp_orig))));
+function tmDraft(){  // bozza -> valori del progetto; bad = righe da completare
+  const offs={},ranges=[],bad=[];
+  TM.rows.forEach(r=>{let v=null;r.bad=false;try{v=Math.round(parseOffset(r.val));}catch(_){r.bad=true;}
+    if(r.mode==="all"){if(v)offs[r.dev]=v;}
+    else{const g=tmRange(r);r.bad=r.bad||!r.val.trim();
+      if(!g.from&&!g.to)r.msg=T("Scegli il periodo da correggere");else if(g.from&&g.to&&fBound(g.from,false)>fBound(g.to,true))r.msg=T("Il periodo finisce prima di iniziare");else r.msg="";
+      if(!r.bad&&!r.msg)ranges.push({...g,offset:v});}
+    if(r.bad||r.msg)bad.push(r);});
+  return{offs,ranges,bad};
+}
+function tmOpen(focus){
+  TM.files=new Map();mediaTimeline().forEach(e=>{effTs(e);const k=devKey(e);if(!TM.files.has(k))TM.files.set(k,[]);TM.files.get(k).push(e);});
+  const offs=S.data.time_offsets||{},ranges=S.data.time_ranges||[];
+  [...Object.keys(offs),...ranges.map(r=>r.device)].forEach(k=>{if(!TM.files.has(k))TM.files.set(k,[]);});
+  const show=v=>{try{return fmtOffset(parseOffset(v));}catch(_){return String(v);}};
+  TM.rows=[];TM.pick=TM.clear=null;TM.all=false;
+  [...TM.files.entries()].sort((a,b)=>b[1].length-a[1].length).forEach(([k,l])=>{
+    l.sort((a,b)=>(a.timestamp_orig||"")<(b.timestamp_orig||"")?-1:1);
+    TM.rows.push({dev:k,mode:"all",val:show(offs[k])});
+    ranges.filter(r=>r.device===k).forEach(r=>TM.rows.push({dev:k,mode:r.from&&r.from===r.to&&r.from.length===10?"day":"range",from:r.from||"",to:r.to||"",val:show(r.offset)||"0",src:r}));});
+  if(focus)focus();
+  tmRender();openModal("m-time");
+  if(TM.focus){const el=document.querySelector(`#t-rows [data-i="${TM.rows.indexOf(TM.focus)}"]`);if(el)el.scrollIntoView({block:"center"});TM.focus=null;}
+}
+function tmAdd(dev,day){
+  const days=tmDays(dev);const r={dev,mode:"day",from:day||(days[0]||[""])[0],to:"",val:""};
+  let at=TM.rows.length;for(let i=0;i<TM.rows.length;i++)if(TM.rows[i].dev===dev)at=i+1;TM.rows.splice(at,0,r);return r;
+}
+function tmRender(){
+  $("#t-rows").innerHTML=TM.rows.map((r,i)=>{
+    const inp=`<div class="c"><input type="text" data-k="val" value="${esc(r.val)}" placeholder="${T("es. +1h")}" title="${T("Correzione")}"><button data-a="pick" title="${T("Scegli una foto e indica la sua ora giusta: lo scarto lo calcola il programma")}">${T("📷 Da una foto")}</button></div><div class="n"></div>`;
+    if(r.mode==="all"){const o=(TM.files.get(r.dev)||[]).map(e=>e.timestamp_orig).filter(Boolean);
+      return `<div class="tr" data-i="${i}"><div class="p"><b>${esc(TD(r.dev))}</b><span class="mute">${T("tutto il viaggio")} • ${esc(fmtMin(o[0]))} → ${esc(fmtMin(o[o.length-1]))}</span></div>${inp}<button data-a="add" title="${T("Aggiungi una correzione valida solo in un periodo")}">${T("＋ Periodo")}</button></div>`;}
+    const days=tmDays(r.dev);if(r.mode==="day"&&r.from&&!days.some(d=>d[0]===r.from))days.push([r.from,0]);
+    const when=r.mode==="day"?`<select data-k="from">${days.map(([d,c])=>`<option value="${d}" ${d===r.from?"selected":""}>${esc(dayLabel(d))} (${c})</option>`).join("")}</select>`
+      :`<input type="datetime-local" data-k="from" value="${esc(fBound(r.from,false).slice(0,16))}"> → <input type="datetime-local" data-k="to" value="${esc(fBound(r.to,true).slice(0,16))}">`;
+    return `<div class="tr per" data-i="${i}"><div class="p"><select data-k="mode"><option value="day" ${r.mode==="day"?"selected":""}>${T("un giorno")}</option><option value="range" ${r.mode==="range"?"selected":""}>${T("da… a…")}</option></select>${when}</div>${inp}<button data-a="del" title="${T("Togli questo periodo")}">✕</button></div>`;}).join("");
+  tmPick();tmUpdate();
+}
+$("#t-rows").addEventListener("input",ev=>{const el=ev.target,k=el.dataset.k;if(k!=="val")return;TM.rows[+el.closest(".tr").dataset.i].val=el.value;tmUpdate();});
+$("#t-rows").addEventListener("change",ev=>{
+  const el=ev.target,k=el.dataset.k;if(!k)return;const r=TM.rows[+el.closest(".tr").dataset.i];
+  if(k==="val"){try{const v=parseOffset(el.value);r.val=el.value=fmtOffset(v)||(r.mode!=="all"&&el.value.trim()?"0":"");}catch(_){}tmUpdate();return;}
+  if(k==="mode"){
+    if(el.value==="range"){const l=tmRowFiles(r).map(e=>e.timestamp_orig),d=r.from.slice(0,10);r.from=l.length?l[0].slice(0,16):d&&d+"T00:00";r.to=l.length?l[l.length-1].slice(0,16):d&&d+"T23:59";}
+    else{r.from=(r.from||r.to).slice(0,10)||(tmDays(r.dev)[0]||[""])[0];r.to="";}
+    r.mode=el.value;tmRender();return;}
+  r[k]=el.value;if(TM.pick&&TM.pick.row===r)tmPick();tmUpdate();
+});
+$("#t-rows").addEventListener("click",ev=>{
+  const b=ev.target.closest("button[data-a]");if(!b)return;const r=TM.rows[+b.closest(".tr").dataset.i];
+  if(b.dataset.a==="add")tmAdd(r.dev);
+  else if(b.dataset.a==="del"){TM.rows=TM.rows.filter(x=>x!==r);if(TM.pick&&TM.pick.row===r)TM.pick=null;}
+  else TM.pick=TM.pick&&TM.pick.row===r?null:{row:r,e:null};
+  tmRender();
+});
+// --- scarto calcolato da una foto di cui si conosce l'ora giusta
+function tmPick(){
+  const box=$("#t-pick"),p=TM.pick;box.style.display=p?"":"none";if(!p){box.innerHTML="";return;}
+  const l=tmRowFiles(p.row).filter(e=>e.timestamp_orig);if(!l.includes(p.e))p.e=null;
+  box.innerHTML=`<div>${T`Scegli una foto di «${esc(TD(p.row.dev))}» di cui conosci l'ora giusta (per esempio con un orologio, o scattata insieme a un'altra):`}</div>
+    <div id="t-strip">${l.map((e,i)=>`<button data-i="${i}" class="${e===p.e?"on":""}" title="${esc(e.rel_path||e.path)}">${smallThumb(e)}${esc(dayT(e.timestamp_orig))}</button>`).join("")||`<span class="mute">${T("Nessun file con un orario in questo periodo")}</span>`}</div><div id="t-pform"></div>`;
+  $("#t-strip").onclick=ev=>{const b=ev.target.closest("button");if(!b)return;p.e=l[+b.dataset.i];$("#t-strip").querySelectorAll("button").forEach(x=>x.classList.toggle("on",x===b));tmPickForm();};
+  const on=$("#t-strip .on");if(on)on.scrollIntoView({block:"nearest",inline:"center"});
+  tmPickForm();
+}
+function tmPickForm(){
+  const p=TM.pick,e=p.e,f=$("#t-pform");if(!e){f.innerHTML="";return;}
+  let off=0;try{off=parseOffset(p.row.val);}catch(_){}
+  const right=isoNorm(e.timestamp_manual)||isoAdd(e.timestamp_orig,off);
+  f.innerHTML=`<div class="row"><img id="t-big" alt="" src="${esc(thumbUrl(e,640))}"><div><div class="mute">${T("Originale: ")}${esc(dayT(e.timestamp_orig))}</div>
+    <div class="row"><label>${T("Ora giusta")} <input type="datetime-local" step="1" id="t-right" value="${esc(right)}"></label></div><button class="pri" id="t-use"></button></div></div>`;
+  const get=()=>{const v=isoNorm($("#t-right").value);return v&&!isNaN(isoDate(v))?Math.round(isoDiff(v,e.timestamp_orig)):null;};
+  const lab=()=>{const v=get();$("#t-use").disabled=v===null;$("#t-use").textContent=T`Usa questo scarto (${v===null?"?":fmtOffset(v)||"0"})`;};
+  $("#t-right").oninput=lab;lab();
+  $("#t-use").onclick=()=>{const v=get();if(v===null)return;p.row.val=fmtOffset(v)||(p.row.mode==="all"?"":"0");TM.pick=null;tmRender();};
+}
+// --- anteprima: conteggi, avvisi e timeline prima/dopo accanto agli scatti delle altre fotocamere
+function tmUpdate(){
+  const {offs,ranges,bad}=tmDraft();
+  document.querySelectorAll("#t-rows .tr").forEach(el=>{const r=TM.rows[+el.dataset.i],n=tmRowFiles(r).length;
+    el.querySelector("[data-k=val]").classList.toggle("err",r.bad&&!!r.val.trim());el.querySelector(".n").textContent=n===1?T("1 file"):T`${n} file`;});
+  const media=mediaTimeline(),after=new Map();let changed=0,manual=0;
+  media.forEach(e=>{const c=corrOf(e,offs,ranges);
+    if(e.timestamp_manual&&!(e===TM.clear&&c.range)){if(c.sec)manual++;after.set(e,e.timestamp||"");return;}
+    const t=e.timestamp_orig?(c.sec?isoAdd(e.timestamp_orig,c.sec):e.timestamp_orig):"";after.set(e,t);if(t!==(e.timestamp||""))changed++;});
+  const warn=bad.filter(r=>r.msg).map(r=>`${TD(r.dev)}: ${r.msg}`);
+  for(let i=0;i<ranges.length;i++)for(let j=i+1;j<ranges.length;j++){const a=ranges[i],b=ranges[j];
+    if(a.device!==b.device||fBound(a.from,false)>(fBound(b.to,true)||"9")||fBound(b.from,false)>(fBound(a.to,true)||"9"))continue;
+    const n=(TM.files.get(a.device)||[]).filter(e=>{const t=isoNorm(e.timestamp_orig);return inRange(a,a.device,t)&&inRange(b,b.device,t);}).length;
+    warn.push(T`«${TD(a.device)}»: i periodi ${rangeLabel(a)} e ${rangeLabel(b)} si sovrappongono. Per i ${n} file in comune vale il secondo.`);}
+  $("#t-sum").innerHTML=warn.map(w=>`<div class="twarn">⚠ ${esc(w)}</div>`).join("")+
+    `<span class="badge ${changed?"ok":""}">${changed?(changed===1?T("1 file cambia orario"):T`${changed} file cambiano orario`):T("Nessun orario cambia rispetto a ora")}</span>`+
+    (manual?` <span class="mute">${T`${manual} con l'orario impostato a mano restano come sono`}</span>`:"");
+  const tl=media.slice().sort((a,b)=>{const x=after.get(a)||"9999",y=after.get(b)||"9999";return x<y?-1:x>y?1:a.path<b.path?-1:a.path>b.path?1:0;});
+  const is=e=>after.get(e)!==(e.timestamp||""),keep=new Set();
+  tl.forEach((e,i)=>{if(is(e))for(let k=i-1;k<=i+1;k++)if(tl[k])keep.add(k);});
+  let idx=[...keep].sort((a,b)=>a-b);const tot=idx.length,LIM=40;if(!TM.all)idx=idx.slice(0,LIM);let last=null;
+  $("#t-prevw").innerHTML=idx.map(i=>{const e=tl[i],c=is(e),gap=last!==null&&i>last+1?'<div class="tp gap">⋯</div>':"";last=i;
+    return gap+`<div class="tp ${c?"ch":""}">${smallThumb(e)}<div>${c?`${esc(dayT(e.timestamp))} → <b>${esc(dayT(after.get(e)))}</b>`:esc(dayT(e.timestamp))}</div><div title="${esc(e.rel_path||e.path)}">📷 ${esc(TD(devKey(e)))}</div></div>`;}).join("")+
+    (idx.length<tot?`<div class="tp gap"><button id="t-more">${T`Mostra gli altri ${tot-idx.length}`}</button></div>`:"");
+  const more=$("#t-more");if(more)more.onclick=()=>{TM.all=true;tmUpdate();};
+}
+$("#btn-times").onclick=()=>{if(S.data)tmOpen();};
+$("#t-per").onclick=()=>{
+  const e=curLB();if(!e)return;const v=isoNorm($("#t-dt").value);if(!v||isNaN(isoDate(v))){toast(T("Data/ora non valida"));return;}
+  effTs(e);if(!e.timestamp_orig){toast(T("Questo file non ha un orario originale: usa «Solo questo file»"));return;}
+  const off=Math.round(isoDiff(v,e.timestamp_orig)),src=corrOf(e).range,touched=v!==isoNorm(e.timestamp)||!!e.timestamp_manual;
+  tmOpen(()=>{
+    let r=src&&TM.rows.find(x=>x.src===src);if(!r)r=tmAdd(devKey(e),e.timestamp_orig.slice(0,10));
+    if(touched){r.val=fmtOffset(off)||"0";TM.clear=e;}else TM.pick={row:r,e};  // ora non ancora corretta: la si indica qui
+    TM.focus=r;});
 };
 $("#t-devs-apply").onclick=()=>{
-  const offs={};try{document.querySelectorAll("#t-devs input[data-dev]").forEach(i=>{const v=parseOffset(i.value);if(v)offs[i.dataset.dev]=Math.round(v);});}
-  catch(err){toast(err.message,4000);return;}
-  S.data.time_offsets=offs;closeModal("m-time");const n=Object.keys(offs).length;
-  afterTimeChange(null,n?(n===1?T("Correzioni applicate a una fotocamera."):T`Correzioni applicate a ${n} fotocamere.`):T("Nessuna correzione d'orario attiva."));
+  const {offs,ranges,bad}=tmDraft();
+  if(bad.length){const r=bad[0];toast(`${TD(r.dev)}: `+(r.msg||(r.val.trim()?T("Correzione non valida: ")+r.val:T("scrivi di quanto spostare gli orari nel periodo, oppure toglilo con ✕"))),5000);return;}
+  S.data.time_offsets=offs;if(ranges.length)S.data.time_ranges=ranges;else delete S.data.time_ranges;
+  if(TM.clear&&corrOf(TM.clear).range)TM.clear.timestamp_manual=null;
+  closeModal("m-time");const n=Object.keys(offs).length+ranges.length;
+  afterTimeChange($("#lightbox").classList.contains("show")?curLB():null,n?(n===1?T("Una correzione d'orario attiva."):T`${n} correzioni d'orario attive.`):T("Nessuna correzione d'orario attiva."));
 };
 
 // ---------- filtro media (inclusione / esclusione) ----------

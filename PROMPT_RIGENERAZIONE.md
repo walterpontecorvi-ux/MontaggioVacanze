@@ -130,6 +130,13 @@ coerenza, geolocalizzazione, ordinamento e mappe; `--time-offset "DISPOSITIVO=OF
 Con `--from-manifest`, se le correzioni cambiano qualcosa, `sort_timeline` riordina per orario tenendo ogni mappa
 subito prima dell'elemento che la seguiva.
 
+**Correzioni per periodo** (`time_ranges`: lista di `{device, from, to, offset}`): valgono solo per i file di quella fotocamera con
+`timestamp_orig` nel periodo (mai l'orario corretto, così il periodo non cambia dopo la correzione). Limiti come nel filtro media:
+giorno intero o minuto incluso. Precedenza: `timestamp_manual`, poi l'ultimo periodo che contiene il file, poi `time_offsets`; il
+periodo sostituisce `time_offsets`, non si somma, e `offset` 0 è valido. Un video gemello prende anche il `timestamp_orig` della foto
+(stessa fotocamera) e `settle_aligned_times` sistema gli altri orari allineati, che ricalcolati devono restare uguali.
+Valgono in ri-analisi, aggiornamento della lista, nuova timeline e render.
+
 ### 4.3 Geolocalizzazione in italiano (`LocalItalianGeoDB`)
 - Al primo avvio scarica GeoNames `cities500.zip` + `alternateNamesV2.zip`, tiene solo i nomi italiani (lingua `it`,
   preferendo quelli preferiti/brevi), salva in `geonames_it.sqlite` e indicizza le città con `scipy.spatial.cKDTree`
@@ -315,6 +322,7 @@ Flussi:
  "music": [ {"path": "...", "name": "...", "duration": 180.2, "trim_start": 0.4, "...": "..."} ],
  "stats": { "km": 0, "stops": 0, "photos": 0, "videos": 0 },
  "time_offsets": { "Canon EOS 200D": -7200 },
+ "time_ranges": [ { "device": "Canon EOS 200D", "from": "2026-07-27", "to": "2026-07-27", "offset": 7200 } ],
  "entries": [ { ...TimelineEntry... } ]
 }
 ```
@@ -434,6 +442,10 @@ Interfaccia (tutto in italiano):
   riordina". Filtro "Orario corretto" e icona 🕒 sulla data delle card. Dopo ogni modifica la timeline si riordina
   in JS con la stessa logica di Python (mappe agganciate all'elemento successivo) e un avviso suggerisce Nuova timeline
   per ricalcolare le mappe. Le frecce e lo Spazio non vengono intercettati mentre si scrive nei campi data/numero.
+  La finestra lavora su una bozza: una riga per fotocamera (tutto il viaggio) più righe **＋ Periodo** (un giorno o da/a), **📷 Da una
+  foto** (scarto = ora giusta - originale), avviso di sovrapposizione, anteprima prima/dopo con gli scatti vicini delle altre
+  fotocamere; il progetto cambia solo con "Applica e riordina". Dal lightbox: **Questa fotocamera, in un periodo…** apre la finestra
+  con il giorno e lo scarto già compilati.
 - **⛔ Filtro media** (v5.7, manifest `media_filter` = `{enabled, date_from, date_to, exclude_days[], exclude_ranges[{from,to}],
   exclude_devices[], exclude_kinds["photo"|"video"], exclude_folders[], exclude_undated}`; per elemento `filter_override`).
   Date "YYYY-MM-DD" = giorno intero, "YYYY-MM-DDTHH:MM" = minuto intero incluso; confronto sull'orario corretto. Python:

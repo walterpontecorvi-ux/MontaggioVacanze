@@ -172,9 +172,13 @@ Tutte le opzioni: `python montaggio_vacanze.py --help`.
 - **🕒 Data e ora** (v5.3): nel lightbox di foto e video si può scrivere l'orario giusto e scegliere **Solo questo file**
   oppure **Tutta la fotocamera** (sposta tutti i file di quel dispositivo della stessa differenza: utile quando
   l'orologio della fotocamera era sbagliato), oppure **⇠ Sposta prima / Sposta dopo ⇢** per cambiare posizione nella
-  timeline. Il pulsante **🕒 Orari fotocamere** elenca i dispositivi e permette di scrivere la correzione (`+1h`,
-  `-2h30m`, `+0:42`, `+1d`). La timeline si riordina subito; i file originali non vengono toccati (manifest:
-  `time_offsets`, `timestamp_orig`, `timestamp_manual`) e le correzioni restano anche dopo **🔄 Ri-analizza**;
+  timeline. **Questa fotocamera, in un periodo…** (v5.17) sposta solo i file scattati da quella fotocamera in un giorno o in
+  un intervallo, per esempio quando l'orologio non si era sincronizzato con il GPS o con il telefono. Il pulsante **🕒 Orari fotocamere** elenca i dispositivi e permette di scrivere la correzione (`+1h`,
+  `-2h30m`, `+0:42`, `+1d`) per tutto il viaggio o, con **＋ Periodo**, per un giorno o da/a; **📷 Da una foto** calcola lo scarto dall'ora
+  giusta di una foto e l'anteprima mostra gli orari prima e dopo accanto agli scatti delle altre fotocamere. Il periodo si
+  riferisce all'orario originale e vale al posto della correzione di tutto il viaggio; se due periodi si sovrappongono
+  vale il secondo; un orario impostato a mano vince sempre. La timeline si riordina subito; i file originali non vengono toccati (manifest:
+  `time_offsets`, `time_ranges`, `timestamp_orig`, `timestamp_manual`) e le correzioni restano anche dopo **🔄 Ri-analizza**;
   per ricalcolare le mappe tra le tappe serve **✨ Nuova timeline**. Da riga di comando: `--time-offset "Canon EOS 200D=+1h"`.
 - **⛔ Filtro media** (v5.7): sceglie quali media entrano nel video senza toccarli uno a uno. Si imposta il
   **periodo** (dal/al, ora facoltativa), si escludono **giorni** con un clic, **fasce orarie**, **fotocamere/telefoni**,
