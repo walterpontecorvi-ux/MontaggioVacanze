@@ -86,7 +86,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.16.0"
+APP_VERSION = "5.17.0"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -384,13 +384,48 @@ def parse_time_offset(v: Any) -> float:
     return sign * float(s)
 
 
-def apply_time_corrections(entries: Sequence[Any], offsets: Optional[Mapping[str, Any]] = None) -> int:
+def normalize_time_ranges(ranges: Any) -> List[Dict[str, Any]]:
+    """time_ranges del manifest: correzioni valide per una fotocamera solo in un periodo.
+
+    Ogni voce e' {"device", "from", "to", "offset"}; from/to si riferiscono all'orario originale della fotocamera (cosi'
+    il periodo non cambia dopo la correzione), con le stesse convenzioni del filtro media: "2025-07-27" = giorno intero,
+    "2025-07-27T18:30" = minuto incluso. offset 0 e' valido: in quel periodo la fotocamera era giusta."""
+    out = []
+    for r in ranges if isinstance(ranges, (list, tuple)) else []:
+        if not isinstance(r, Mapping):
+            continue
+        dev, a, b = (str(r.get(k) or "").strip() for k in ("device", "from", "to"))
+        try:
+            off = parse_time_offset(r.get("offset"))
+            lo, hi = _filter_bound(a, False), _filter_bound(b, True)
+        except ValueError:
+            lo = hi = None
+        if not dev or (a and lo is None) or (b and hi is None) or (lo is None and hi is None):
+            LOG.warning("Correzione d'orario per periodo non valida, ignorata: %s", r)
+            continue
+        out.append({"device": dev, "from": a, "to": b, "offset": off, "_lo": lo, "_hi": hi})
+    return out
+
+
+def time_correction_for(device: str, orig: Optional[_dt.datetime], offsets: Mapping[str, float],
+                        ranges: Sequence[Mapping[str, Any]]) -> float:
+    """Scarto (secondi) per un file della fotocamera scattato all'ora originale orig: il periodo sostituisce la correzione
+    di tutta la fotocamera; se due periodi si sovrappongono vale l'ultimo. ranges viene da normalize_time_ranges."""
+    if orig is not None:
+        for r in reversed(ranges):
+            if r["device"] == device and (r["_lo"] is None or orig >= r["_lo"]) and (r["_hi"] is None or orig <= r["_hi"]):
+                return r["offset"]
+    return offsets.get(device, 0.0)
+
+
+def apply_time_corrections(entries: Sequence[Any], offsets: Optional[Mapping[str, Any]] = None, ranges: Any = None) -> int:
     """Applica le correzioni d'orario dell'utente in modo non distruttivo.
 
-    timestamp_orig conserva l'orario originale; timestamp diventa timestamp_manual (se impostato)
-    oppure timestamp_orig + offset del dispositivo (time_offsets[device]). Ritorna quanti elementi cambiano.
+    timestamp_orig conserva l'orario originale; timestamp diventa timestamp_manual (se impostato) oppure
+    timestamp_orig + scarto del periodo (time_ranges) o del dispositivo (time_offsets). Ritorna quanti elementi cambiano.
     """
     offs = {str(k): parse_time_offset(v) for k, v in (offsets or {}).items()}
+    rngs = normalize_time_ranges(ranges)
     n = 0
     for e in entries:
         if e.kind == "map":
@@ -399,7 +434,7 @@ def apply_time_corrections(entries: Sequence[Any], offsets: Optional[Mapping[str
             e.timestamp_orig = e.timestamp
         manual = iso_to_dt(e.timestamp_manual)
         base = iso_to_dt(e.timestamp_orig)
-        off = offs.get(time_device_key(e), 0.0)
+        off = time_correction_for(time_device_key(e), base, offs, rngs)
         new = manual if manual is not None else (base + _dt.timedelta(seconds=off) if base is not None and off else base)
         if new is None:
             continue
@@ -410,6 +445,28 @@ def apply_time_corrections(entries: Sequence[Any], offsets: Optional[Mapping[str
     return n
 
 
+def settle_aligned_times(entries: Sequence[Any], offsets: Mapping[str, Any], ranges: Any) -> None:
+    """Dopo l'allineamento dell'analisi (gemelli, teletrasporti) timestamp_orig e' cambiato e puo' essere entrato o uscito da
+    un periodo: qui si sceglie l'orario originale che, ricalcolato, porta proprio a quello allineato."""
+    rngs = normalize_time_ranges(ranges)
+    if not rngs:
+        return
+    offs = {str(k): parse_time_offset(v) for k, v in (offsets or {}).items()}
+    for e in entries:
+        shown, orig, dev = e.dt, iso_to_dt(e.timestamp_orig), time_device_key(e)
+        if e.timestamp_source not in ALIGNED_TS_SOURCES or e.timestamp_manual or shown is None or orig is None:
+            continue
+        if orig + _dt.timedelta(seconds=time_correction_for(dev, orig, offs, rngs)) == shown:
+            continue
+        for off in [r["offset"] for r in reversed(rngs) if r["device"] == dev] + [offs.get(dev, 0.0)]:
+            cand = shown - _dt.timedelta(seconds=off)
+            if time_correction_for(dev, cand, offs, rngs) == off:
+                e.timestamp_orig = dt_to_iso(cand)
+                break
+        else:  # nessun orario originale porta li': si fissa quello allineato
+            e.timestamp_manual = e.timestamp
+
+
 ALIGNED_TS_SOURCES = ("twin", "reanchored")  # orario dei metadati sbagliato, corretto dall'analisi
 
 
@@ -417,6 +474,8 @@ def keep_aligned_times(data: Mapping[str, Any]) -> int:
     """Manifest salvati prima della 5.14: per gli orari corretti dall'analisi timestamp_orig era ancora quello sbagliato dei
     metadati, e il render lo rimetteva. Qui diventa l'orario corretto, al netto della correzione del dispositivo."""
     n = 0
+    if data.get("time_ranges"):  # salvato dalla 5.17 in poi: timestamp_orig e' gia' quello giusto
+        return 0
     offs = data.get("time_offsets") or {}
     for d in data.get("entries") or []:
         if not isinstance(d, dict) or d.get("timestamp_source") not in ALIGNED_TS_SOURCES or d.get("timestamp_manual"):
@@ -432,19 +491,20 @@ def keep_aligned_times(data: Mapping[str, Any]) -> int:
     return n
 
 
-def load_time_corrections(manifest_path: Optional[Path]) -> Tuple[Dict[str, Any], Dict[str, str]]:
-    """Dal manifest precedente: (time_offsets per dispositivo, {path: timestamp_manual})."""
+def load_time_corrections(manifest_path: Optional[Path]) -> Tuple[Dict[str, Any], Dict[str, str], List[Dict[str, Any]]]:
+    """Dal manifest precedente: (time_offsets per dispositivo, {path: timestamp_manual}, time_ranges)."""
     if not manifest_path or not Path(manifest_path).exists():
-        return {}, {}
+        return {}, {}, []
     try:
         data = read_manifest_json(Path(manifest_path))
     except Exception as ex:
         LOG.warning("Manifest precedente non leggibile: %s", ex)
-        return {}, {}
+        return {}, {}, []
     offs = {str(k): v for k, v in (data.get("time_offsets") or {}).items() if parse_time_offset(v)}
     manual = {str(d.get("path")): d["timestamp_manual"] for d in data.get("entries", [])
               if isinstance(d, dict) and d.get("timestamp_manual") and d.get("kind") != "map"}
-    return offs, manual
+    ranges = [{k: r[k] for k in ("device", "from", "to", "offset")} for r in normalize_time_ranges(data.get("time_ranges"))]
+    return offs, manual, ranges
 
 
 def load_media_filter(manifest_path: Optional[Path], args: Optional[argparse.Namespace] = None) -> Dict[str, Any]:
@@ -2126,6 +2186,8 @@ def validate_and_fix_spatiotemporal_coherency(entries: List[TimelineEntry], fix:
                 msg = f"Orario allineato al gemello {Path(ref.path).name} (scarto {delta / 60:.0f} min)"
                 if fix:
                     v.align_dt(ref.dt, "twin")
+                    if ref.timestamp_orig and v.timestamp_orig and not ref.timestamp_manual and time_device_key(ref) == time_device_key(v):
+                        v.timestamp_orig = ref.timestamp_orig  # stesso originale: seguono insieme ogni correzione
                     if not v.has_gps and ref.has_gps:
                         v.lat, v.lon = ref.lat, ref.lon
                         v.gps_accuracy_m = ref.gps_accuracy_m
@@ -5187,26 +5249,27 @@ def run_analysis(args: argparse.Namespace) -> Tuple[List[TimelineEntry], List[Di
     fresh_timeline = bool(getattr(args, "new_timeline", None))
     src = args.new_timeline if fresh_timeline else args.export_manifest
     prev = Path(src) if src else None
-    offsets, manual = load_time_corrections(prev)
+    offsets, manual, ranges = load_time_corrections(prev)
     for spec in getattr(args, "time_offset", None) or []:
         dev, sep, val = str(spec).rpartition("=")
         if not sep or not dev.strip():
             raise SystemExit(f"--time-offset non valido: {spec!r} (formato DISPOSITIVO=OFFSET, es. \"Canon EOS=+1h\")")
         offsets[dev.strip()] = parse_time_offset(val)
     offsets = {k: parse_time_offset(v) for k, v in offsets.items() if parse_time_offset(v)}
-    args.time_offsets = offsets
+    args.time_offsets, args.time_ranges = offsets, ranges
     for e in entries:
         if e.path in manual:
             e.timestamp_manual = manual[e.path]
-    nfix = apply_time_corrections(entries, offsets)
+    nfix = apply_time_corrections(entries, offsets, ranges)
     if nfix:
-        LOG.info("Correzioni d'orario dell'utente applicate a %d elementi (%d dispositivi con offset, %d orari manuali)",
-                 nfix, len(offsets), sum(1 for e in entries if e.timestamp_manual))
+        LOG.info("Correzioni d'orario dell'utente applicate a %d elementi (%d dispositivi con offset, %d periodi, %d orari manuali)",
+                 nfix, len(offsets), len(ranges), sum(1 for e in entries if e.timestamp_manual))
     devices = sorted({e.device for e in entries if e.device})
     if len(devices) > 1:
         LOG.info("Sorgenti diverse rilevate (%d dispositivi: %s): abbinamento per nome '%s'", len(devices),
                  ", ".join(devices[:6]) + ("…" if len(devices) > 6 else ""), args.name_match)
     validate_and_fix_spatiotemporal_coherency(entries, fix=not args.no_fix_anomalies, name_match=args.name_match)
+    settle_aligned_times(entries, offsets, ranges)
     geo = LocalItalianGeoDB(offline=args.offline)
     geolocate_entries(entries, geo, infer_same_min=args.infer_location_min, infer_other_min=args.infer_location_other_min)
     entries.sort(key=lambda e: (e.dt or _dt.datetime.max, e.path))
@@ -5591,7 +5654,7 @@ def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.Argu
                          "condivisione di rete sia montata e che la cartella media sia giusta. Se li hai davvero eliminati crea una Nuova timeline.")
     # --- 4. aggiornamento degli elementi ------------------------------------------------------------------------
     result = {"renamed": 0, "changed": len(changed), "added": len(free), "removed": len(lost), "reset": 0}
-    offsets = data.get("time_offsets") or {}
+    offsets, ranges = data.get("time_offsets") or {}, data.get("time_ranges")
     new_names: Dict[str, str] = {}
     locate: List[TimelineEntry] = []
     reposition: List[TimelineEntry] = []
@@ -5624,7 +5687,7 @@ def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.Argu
             remember(p, fresh[p])
         moved, reset = _apply_new_content(e, fresh[p])
         set_name(e, p)
-        apply_time_corrections([e], offsets)
+        apply_time_corrections([e], offsets, ranges)
         result["reset"] += reset
         if moved:
             locate.append(e)
@@ -5661,7 +5724,7 @@ def refresh_manifest(path: Path, args: argparse.Namespace, parser: argparse.Argu
                 e.include = False
                 e.ai_note = f"Esclusa: sembra una copia di {Path(orig.path).name}"
         LOG.info("Aggiunto: %s", e.rel_path)
-    apply_time_corrections(added, offsets)
+    apply_time_corrections(added, offsets, ranges)
     locate += added
     if reanalyze:
         places = [str(p.get("name") or "") for p in data.get("custom_places") or [] if isinstance(p, dict)]
@@ -5966,7 +6029,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if subtitle is None:
                 subtitle = man.get("subtitle") or None
             entries = man["entries"]
-            if apply_time_corrections(entries, man.get("time_offsets") or {}):
+            if apply_time_corrections(entries, man.get("time_offsets") or {}, man.get("time_ranges")):
                 entries = sort_timeline(entries)
                 LOG.info("Orari corretti secondo le impostazioni del manifest: timeline riordinata")
             hit = apply_media_filter(entries, media_filter_with_args(man.get("media_filter"), args))
@@ -5989,6 +6052,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     subtitle = period_subtitle([e.dt for e in entries if e.include and e.dt and e.kind != "map"])
                 args.subtitle = subtitle
                 extra: Dict[str, Any] = {"time_offsets": dict(getattr(args, "time_offsets", None) or {})}
+                if getattr(args, "time_ranges", None):
+                    extra["time_ranges"] = args.time_ranges
                 if getattr(args, "media_filter", None):
                     extra["media_filter"] = args.media_filter
                 places = load_custom_places(Path(args.new_timeline or args.export_manifest) if args.new_timeline or args.export_manifest else None)
