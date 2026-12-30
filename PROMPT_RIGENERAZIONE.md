@@ -226,6 +226,12 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
 - Decodifica diretta via pipe ffmpeg in RGB (`rawvideo`), con filtro SAR (`scale='trunc(iw*sar/2)*2':ih,setsar=1`) e
   rotazione automatica: niente stretch né rotazioni sbagliate. Pool di lettori riutilizzabili.
 - Video verticali restano verticali, con crop sopra/sotto `--vertical-crop` (default 0.12).
+- (v5.19) **Colore dei video**: `video_color()` legge matrice, primarie e transfer dalla riga dello stream; HLG, PQ e Display P3
+  passano in BT.709 con una tabella 3D (`convert_to_bt709` → `.cube` in cache → filtro `lut3d`): bianco HDR 203 nit, alte luci
+  compresse fino a 1000 nit, colori fuori gamma desaturati senza cambiare tinta. HD senza indicazioni = BT.709 (non BT.601).
+  Stessi filtri (`video_convert_filters`) per render, fotogramma di analisi e miniature.
+- (v5.19) **Definizione**: Lanczos, poi `unsharp` sulla sola luminanza con intensità legata all'ingrandimento
+  (`video_sharpen_amount`), livello `--video-sharpness no|leggera|normale|forte` (manifest `video_sharpness`). libx264 crf 18.
 - Oltre `--max-video-dur` (default 10 s; 0 = intero) si cerca automaticamente il momento migliore (movimento,
   nitidezza, volti) salvo `--no-highlights`; `video_start`/`video_end` nel manifest.
 - Audio originale del video mixato con **ducking** della musica (`--duck-level` 0.3, `--video-audio-volume`,
@@ -280,6 +286,7 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
 --name-match strict|loose|off                         --infer-location-min 120   --infer-location-other-min 20
 --time-offset "DISPOSITIVO=+1h" (ripetibile)
 --no-map  --map-min-items 3  --map-min-km 30          --vertical-bg dark|blur|black   --vertical-crop 0.12
+--video-sharpness no|leggera|normale|forte
 --no-chapters  --no-trim-silence  --no-beat-sync      --no-video-audio  --video-audio-volume 1.0  --duck-level 0.3
 --format 1080p|2k|4k|youtube  --resolution 1920x1080  --fps 30  --cpu  --preset medium  --preview  --preview-res 360|720
 --dry-run  --export-manifest JSON  --from-manifest JSON  --refresh-manifest JSON  --reanalyze-manifest JSON  --new-timeline JSON  --debug  --log-file [PERCORSO]  --version

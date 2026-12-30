@@ -374,6 +374,8 @@ def cli_flags_from_options(opts: Dict[str, Any]) -> List[str]:
         f.extend(["--name-match", opts["name_match"]])
     if opts.get("place_detail") in ("localita", "quartiere", "citta", "paese"):
         f.extend(["--place-detail", opts["place_detail"]])
+    if opts.get("video_sharpness") in mv.VIDEO_SHARPNESS:
+        f.extend(["--video-sharpness", opts["video_sharpness"]])
     if opts.get("output_format") in mv.OUTPUT_FORMATS:
         f.extend(["--format", opts["output_format"]])
     if opts.get("vertical_bg") in ("dark", "blur", "black"):
@@ -458,12 +460,14 @@ class ThumbService:
         return self.encode_jpeg(out, 88)
 
     def video(self, path: Path, size: int, t: float = 0.5, rotate: int = 0) -> bytes:
-        cache = self._key(path, size, f"video{t:.1f}" + (f"r{rotate}" if rotate else ""))
+        cache = self._key(path, size, f"video709-{t:.1f}" + (f"r{rotate}" if rotate else ""))
         if cache.exists():
             return cache.read_bytes()
         vf = f"{mv.SAR_FILTER},scale='if(gt(iw,ih),{size},-2)':'if(gt(iw,ih),-2,{size})'"
         if rotate:
             vf += "," + mv.ROTATE_FILTERS[rotate]
+        # il JPEG vuole la matrice BT.601 a livelli pieni
+        vf = ",".join([vf] + mv.video_convert_filters(mv.video_color(path)) + ["scale=out_color_matrix=smpte170m:out_range=pc", "format=yuvj420p"])
         data = b""
         for tt in (t, 0.0):
             res = mv.run_ffmpeg(["-loglevel", "error", "-ss", f"{tt:.2f}", "-i", str(path), "-frames:v", "1", "-vf", vf,
@@ -1353,6 +1357,7 @@ header .render{margin-left:auto}
         <span id="outbadge" class="badge">–</span><button id="btn-openmp4" style="display:none">▶ Apri MP4</button></div>
       <div class="row"><label class="l">Titolo</label><input type="text" id="f-title" class="grow"><label class="mute">Sottotitolo</label><input type="text" id="f-subtitle" class="grow"></div>
       <div class="row"><label class="l">📍 Luoghi</label><select id="f-place" title="Dettaglio del luogo mostrato nel video (vale per anteprime e render)"><option value="localita">località: luogo • quartiere, città, paese</option><option value="quartiere">quartiere, città, paese</option><option value="citta">città, paese</option><option value="paese">solo paese</option></select><span id="place-ex" class="mute"></span></div>
+      <div class="row"><label class="l">🎞 Nitidezza video</label><select id="f-vsharp" title="Nitidezza aggiunta ai video nelle anteprime e nel render, più forte quando vengono ingranditi (le foto non cambiano)"><option value="no">nessuna</option><option value="leggera">leggera</option><option value="normale">normale</option><option value="forte">forte</option></select></div>
       <div class="row"><label class="l">Stima</label><span id="estimate" class="mute"></span></div>
     </div>
     <div class="panel">
@@ -1662,6 +1667,7 @@ async function openProject(name){
   else mw.style.display="none";
   $("#f-title").value=S.data.title||"";$("#f-subtitle").value=S.data.subtitle||"";
   $("#f-place").value=opt("place_detail","localita");placeExample();
+  $("#f-vsharp").value=opt("video_sharpness","normale");
   $("#f-format").value=S.preview&&S.preview.name===name?S.preview.format:opt("output_format","")||RES_FORMAT[opt("resolution","")]||"1080p";formatInfo();
   $("#f-rec").checked=opt("recursive",true)!==false;$("#f-noraw").checked=!opt("include_raw",false);
   $("#btn-fit").textContent=T`⏱ Adatta foto MP3 (${opt("min_photo_dur",3)}-${opt("max_photo_dur",5)}s)`;
@@ -1689,6 +1695,7 @@ $("#f-format").addEventListener("change",()=>{formatInfo();if(!S.data)return;con
   S.preview=null;S.data.options=S.data.options||{};S.data.options.output_format=f;markDirty();});
 function placeExample(){const e=(S.data.entries||[]).find(x=>x.kind!=="map"&&x.city_name&&(x.location_name||"").includes(" • "))||(S.data.entries||[]).find(x=>x.kind!=="map"&&x.city_name);$("#place-ex").textContent=e?T("es. ")+placeLabel(e,$("#f-place").value):"";}
 $("#f-place").addEventListener("change",()=>{S.data.options=S.data.options||{};S.data.options.place_detail=$("#f-place").value;placeExample();markDirty();});
+$("#f-vsharp").addEventListener("change",()=>{S.data.options=S.data.options||{};S.data.options.video_sharpness=$("#f-vsharp").value;markDirty();});
 $("#f-music").addEventListener("change",()=>{markDirty();mp3Duration();});
 $("#f-output").addEventListener("input",()=>{markDirty();clearTimeout(S._oc);S._oc=setTimeout(checkOutput,350);});
 $("#projsel").addEventListener("change",e=>{if(e.target.value)loadList(e.target.value);else openProjects();});

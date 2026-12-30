@@ -93,6 +93,11 @@ Servizio sempre attivo (Linux con systemd): `./install_systemd_service.sh` (serv
   e' il menu "📍 Luoghi" del progetto e vale per anteprime e render senza ri-analizzare. Le etichette scritte a mano restano invariate.
 7. **Video**: decodifica diretta via pipe ffmpeg (niente stretch da SAR o rotazioni sbagliate), verticali sempre
    verticali con `--vertical-crop`, highlights automatici oltre `--max-video-dur` (default 10 s), audio originale con ducking.
+   **Colori** (v5.19): i video HDR (HLG/Dolby Vision 8.4 e PQ) e Display P3 degli iPhone sono convertiti da soli nei colori
+   normali (BT.709), prima uscivano slavati; Nikon W300 e Sony RX10 IV sono già BT.709 e tengono i loro colori. Vale per
+   miniature, anteprime e render, anche nei progetti già fatti, senza ri-analizzare. **Definizione** (v5.19): ridimensionamento
+   Lanczos e nitidezza `--video-sharpness no|leggera|normale|forte` (menu "🎞 Nitidezza video" del progetto), più forte quando
+   il video viene ingrandito, per esempio da 1080p a 4K; render normali a crf 18 invece di 20 (file più grandi).
 8. **Montaggio**: slide iniziale con sottotitolo dal periodo ("luglio - agosto 2026"), mappe animate tra tappe reali
    (`--map-min-items`, `--map-min-km`, `--no-map`), overlay luogo + data (stesso font), slide finale con km/tappe/foto/video,
    capitoli MP4 + `*_capitoli.txt` (`--no-chapters`).

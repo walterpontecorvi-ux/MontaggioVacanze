@@ -86,7 +86,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.17.0"
+APP_VERSION = "5.19.0"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -3360,13 +3360,151 @@ class AIAnalyzer:
 SAR_FILTER = "scale='trunc(iw*sar/2)*2':ih,setsar=1"
 ROTATE_FILTERS = {90: "transpose=1", 180: "hflip,vflip", 270: "transpose=2"}  # rotazione oraria
 
+# --- colore: HDR (HLG/PQ) e Display P3 degli iPhone -> BT.709, il colore dei filmati finali ---
+_RE_VCOLOR = re.compile(r"(yuvj?\d{3}p\w*|nv12|p010\w*)\(([^()]*)\)")
+_COLOR_MATRICES = {"bt709": "bt709", "bt2020nc": "bt2020", "bt2020c": "bt2020", "smpte170m": "smpte170m", "bt470bg": "smpte170m",
+                   "fcc": "fcc", "smpte240m": "smpte240m"}
+_LUT_SIZE = 49
+_LUT_VERSION = 1
+_LUT_LOCK = threading.Lock()
+_VIDEO_COLOR_CACHE: Dict[Tuple[str, float], "VideoColor"] = {}
+
+
+@dataclass(frozen=True)
+class VideoColor:
+    matrix: str = ""  # valore di in_color_matrix per il filtro scale
+    lut: str = ""     # "hlg", "pq", "p3" oppure "" (gia' BT.709)
+
+
+def parse_video_color(stream_line: str) -> VideoColor:
+    """Colore di un video dalla riga "Stream ... Video:" di ffmpeg, es. yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67)."""
+    dims = re.search(r"\b(\d{2,5})x(\d{2,5})\b", stream_line)
+    hd = bool(dims) and max(int(dims.group(1)), int(dims.group(2))) >= 1280
+    space = prim = trc = ""
+    m = _RE_VCOLOR.search(stream_line)
+    if m:
+        for part in (x.strip() for x in m.group(2).split(",")):
+            if part.count("/") == 2:
+                space, prim, trc = part.split("/")
+            elif part in _COLOR_MATRICES:  # ffmpeg scrive un solo nome quando i tre valori coincidono
+                space = prim = trc = part
+    # senza indicazioni ffmpeg userebbe BT.601 anche per l'HD, che invece e' BT.709
+    matrix = _COLOR_MATRICES.get(space, "bt709" if hd else "smpte170m")
+    lut = {"arib-std-b67": "hlg", "smpte2084": "pq"}.get(trc, "p3" if prim in ("smpte432", "smpte431") else "")
+    return VideoColor(matrix, lut)
+
+
+def video_color(path: Path | str) -> VideoColor:
+    p = str(path)
+    try:
+        key = (p, os.path.getmtime(p))
+    except OSError:
+        return VideoColor()
+    if key not in _VIDEO_COLOR_CACHE:
+        color = VideoColor()
+        try:
+            txt = run_ffmpeg(["-i", p], timeout=60).stderr.decode("utf-8", errors="replace")
+            line = next((ln for ln in txt.splitlines() if _RE_VSTREAM.search(ln)), "")
+            if line:
+                color = parse_video_color(line)
+        except Exception as e:
+            LOG.warning("Colore del video non leggibile %s: %s", p, e)
+        _VIDEO_COLOR_CACHE[key] = color
+    return _VIDEO_COLOR_CACHE[key]
+
+
+def convert_to_bt709(rgb: np.ndarray, kind: str) -> np.ndarray:
+    """RGB 0..1 codificato HLG, PQ (primarie BT.2020) o Display P3 -> RGB 0..1 BT.709 per schermi normali."""
+    v = np.clip(np.asarray(rgb, dtype=np.float64), 0.0, 1.0)
+    if kind == "p3":
+        lin = v ** 2.2
+        to709 = np.array([[1.2249, -0.2247, 0.0], [-0.0420, 1.0419, 0.0], [-0.0197, -0.0786, 1.0979]])
+    else:
+        if kind == "hlg":  # BT.2100: segnale -> luce di scena -> schermo da 1000 nit (gamma 1.2)
+            a, b, c = 0.17883277, 0.28466892, 0.55991073
+            scene = np.where(v <= 0.5, v * v / 3.0, (np.exp((v - c) / a) + b) / 12.0)
+            ys = scene @ np.array([0.2627, 0.6780, 0.0593])
+            nits = 1000.0 * scene * np.maximum(ys, 1e-9)[..., None] ** 0.2
+        else:
+            q = v ** (1 / 78.84375)
+            nits = 10000.0 * (np.maximum(q - 0.8359375, 0.0) / (18.8515625 - 18.6875 * q)) ** (1 / 0.1593017578125)
+        lin = nits / 203.0  # 203 nit = bianco di riferimento HDR (BT.2408)
+        to709 = np.array([[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]])
+    lin = lin @ (to709 / to709.sum(axis=1, keepdims=True)).T  # i grigi restano grigi
+    luma = np.maximum(lin @ np.array([0.2126, 0.7152, 0.0722]), 0.0)[..., None]
+    low = lin.min(axis=-1, keepdims=True)  # colori fuori gamma: meno saturi quanto basta, senza cambiare tinta
+    lin = luma + (lin - luma) * np.where(low < 0, luma / np.maximum(luma - low, 1e-12), 1.0)
+    if kind != "p3":  # sotto il ginocchio la luce resta com'e', sopra le alte luci sono compresse fino a 1000 nit
+        knee = 0.5
+        peak = (1000.0 / 203.0 - knee) / (1.0 - knee)
+
+        def curve(x: np.ndarray) -> np.ndarray:
+            u = np.clip((x - knee) / (1.0 - knee), 0.0, peak)
+            return np.where(x <= knee, x, knee + (1.0 - knee) * u * (1.0 + u / peak ** 2) / (1.0 + u))
+
+        top = np.maximum(lin.max(axis=-1, keepdims=True), 1e-9)
+        lin = 0.5 * lin * curve(top) / top + 0.5 * curve(lin)  # meta' conserva la tinta, meta' schiarisce le luci come una pellicola
+    return np.clip(lin, 0.0, 1.0) ** (1 / 2.2)
+
+
+def color_lut_file(kind: str) -> Path:
+    """Tabella .cube per il filtro lut3d di ffmpeg, calcolata una volta e tenuta in cache."""
+    path = CACHE_ROOT / "luts" / f"{kind}_bt709_v{_LUT_VERSION}_{_LUT_SIZE}.cube"
+    with _LUT_LOCK:
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            ax = np.linspace(0.0, 1.0, _LUT_SIZE)
+            b, g, r = np.meshgrid(ax, ax, ax, indexing="ij")  # nel formato .cube il rosso varia per primo
+            table = convert_to_bt709(np.stack([r, g, b], axis=-1).reshape(-1, 3), kind)
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            with open(tmp, "w", encoding="ascii") as f:
+                f.write(f"LUT_3D_SIZE {_LUT_SIZE}\n")
+                np.savetxt(f, table, fmt="%.6f")
+            os.replace(tmp, path)
+    return path
+
+
+def _filter_path(path: Path) -> str:
+    """Percorso come valore di un'opzione dentro -vf (due livelli di protezione: opzione e catena di filtri)."""
+    s = re.sub(r"([\\':])", r"\\\1", str(path).replace("\\", "/"))
+    return re.sub(r"([\\'\[\],;])", r"\\\1", s)
+
+
+def video_convert_filters(color: VideoColor, size: str = "", sharpen: float = 0.0, enlarge: bool = False) -> List[str]:
+    """Filtri ffmpeg: ridimensiona, applica la nitidezza alla sola luminanza e porta i colori in RGB BT.709."""
+    flags = "flags=lanczos+accurate_rnd+full_chroma_int"
+    matrix = f"in_color_matrix={color.matrix}:" if color.matrix else ""
+    if color.lut and enlarge:  # la tabella dei colori costa per pixel: prima di ingrandire
+        rgb = video_convert_filters(color)
+        return rgb + [f"scale={size}:out_color_matrix=bt709:out_range=tv:{flags}", "format=yuv444p10",
+                      f"unsharp=5:5:{sharpen:.3f}:5:5:0", f"scale=in_color_matrix=bt709:in_range=tv:{flags}", "format=gbrp"]
+    keep = f"{matrix}out_color_matrix={color.matrix}:" if color.matrix else ""
+    vf: List[str] = []
+    depth = "10" if color.lut else ""
+    if sharpen > 0.01:
+        vf += [f"scale={size + ':' if size else ''}{keep}{flags}", f"format=yuv444p{depth}", f"unsharp=5:5:{sharpen:.3f}:5:5:0"]
+        size = ""
+    vf += [f"scale={size + ':' if size else ''}{matrix}{flags}", f"format=gbrp{depth}"]
+    if color.lut:
+        vf.append(f"lut3d=file={_filter_path(color_lut_file(color.lut))}:interp=tetrahedral")
+    return vf
+
+
+VIDEO_SHARPNESS = {"no": 0.0, "leggera": 0.5, "normale": 1.0, "forte": 1.6}
+
+
+def video_sharpen_amount(level: str, zoom: float) -> float:
+    """Intensita' per il filtro unsharp: cresce con l'ingrandimento, che e' cio' che ammorbidisce l'immagine."""
+    return VIDEO_SHARPNESS.get(level, 1.0) * float(np.interp(zoom, [0.5, 1.0, 2.0], [0.2, 0.35, 0.8]))
+
 
 def probe_video_upright_frame(path: Path | str, t: float = 0.5) -> Optional[np.ndarray]:
     """Estrae 1 frame PNG (autorotazione displaymatrix + correzione SAR) per conoscere le dimensioni
     reali di visualizzazione. Ritorna RGB uint8 o None."""
+    vf = ",".join([SAR_FILTER] + video_convert_filters(video_color(path)))
     for tt in (t, 0.0):
         try:
-            res = run_ffmpeg(["-ss", f"{max(0.0, tt):.3f}", "-i", str(path), "-frames:v", "1", "-vf", SAR_FILTER,
+            res = run_ffmpeg(["-ss", f"{max(0.0, tt):.3f}", "-i", str(path), "-frames:v", "1", "-vf", vf,
                               "-f", "image2pipe", "-vcodec", "png", "-"], timeout=60)
             if res.returncode == 0 and res.stdout:
                 with Image.open(io.BytesIO(res.stdout)) as im:
@@ -3380,13 +3518,15 @@ class DirectFFmpegSegmentReader:
     """Decodifica diretta di un segmento video via pipe ffmpeg rawvideo rgb24 (niente VideoFileClip).
 
     Il filtro scale='trunc(iw*sar/2)*2':ih,setsar=1 elimina deformazioni da SAR != 1:1, l'autorotazione
-    di ffmpeg applica la displaymatrix. Facoltativo: crop (x, y, w, h) e scala finale out_size.
+    di ffmpeg applica la displaymatrix. HDR e Display P3 diventano BT.709 (vedi video_convert_filters).
+    Facoltativo: crop (x, y, w, h), scala finale out_size e nitidezza (livello di VIDEO_SHARPNESS).
     """
 
     def __init__(self, path: Path | str, start: float, duration: float, fps: float,
                  src_size: Tuple[int, int], crop: Optional[Tuple[int, int, int, int]] = None,
-                 out_size: Optional[Tuple[int, int]] = None, rotate: int = 0):
+                 out_size: Optional[Tuple[int, int]] = None, rotate: int = 0, sharpness: str = "no"):
         self.path = str(path)
+        self.sharpness = sharpness
         self.rotate = int(rotate or 0) % 360  # src_size e crop si riferiscono al video gia' ruotato
         self.start = max(0.0, float(start))
         self.duration = max(0.05, float(duration))
@@ -3409,8 +3549,10 @@ class DirectFFmpegSegmentReader:
         if self.crop:
             x, y, w, h = self.crop
             vf.append(f"crop={w}:{h}:{x}:{y}")
-        vf.append(f"scale={self.out_w}:{self.out_h}:flags=bicubic")
-        vf.append(f"fps={self.fps}")
+        vf.append(f"fps={self.fps}")  # prima di scala e colori: i fotogrammi scartati non costano nulla
+        zoom = self.out_h / max(1, self.crop[3] if self.crop else self.src_h)
+        vf += video_convert_filters(video_color(self.path), f"{self.out_w}:{self.out_h}",
+                                    video_sharpen_amount(self.sharpness, zoom), enlarge=zoom > 1.0)
         cmd = [get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", f"{self.start:.3f}",
                "-i", self.path, "-t", f"{self.duration + 0.5:.3f}", "-an", "-vf", ",".join(vf),
                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
@@ -4009,7 +4151,7 @@ def stratified_select(photos: Sequence[TimelineEntry], n_keep: int) -> List[Time
 #  Manifest JSON
 # =============================================================================
 MANIFEST_OPTION_KEYS = ("recursive", "include_raw", "min_photo_dur", "max_photo_dur", "max_video_dur", "highlights", "keep_duplicates", "straighten",
-                        "fix_anomalies", "offline", "name_match", "infer_location_min", "infer_location_other_min", "map", "map_min_items", "map_min_km", "vertical_bg", "vertical_crop", "place_detail",
+                        "fix_anomalies", "offline", "name_match", "infer_location_min", "infer_location_other_min", "map", "map_min_items", "map_min_km", "vertical_bg", "vertical_crop", "place_detail", "video_sharpness",
                         "trim_silence", "beat_sync", "chapters", "fps", "resolution", "output_format", "preset", "cpu", "video_audio",
                         "duck_level")
 
@@ -4023,7 +4165,7 @@ def options_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "infer_location_min": args.infer_location_min, "infer_location_other_min": args.infer_location_other_min,
         "map": not args.no_map,
         "map_min_items": args.map_min_items, "map_min_km": args.map_min_km, "vertical_bg": args.vertical_bg,
-        "place_detail": getattr(args, "place_detail", "localita"),
+        "place_detail": getattr(args, "place_detail", "localita"), "video_sharpness": getattr(args, "video_sharpness", "normale"),
         "vertical_crop": args.vertical_crop, "trim_silence": not args.no_trim_silence, "beat_sync": not args.no_beat_sync,
         "chapters": not args.no_chapters, "fps": args.fps, "resolution": args.resolution,
         "output_format": getattr(args, "output_format", ""), "preset": args.preset,
@@ -4723,7 +4865,8 @@ class VideoSegment(Segment):
         e = self.entry
         return self.pool.get(id(self), lambda: DirectFFmpegSegmentReader(self.path, e.video_start, self.duration, self.fps,
                                                                        self.src, self.crop, self.out,
-                                                                       rotate=e.rotate_deg))
+                                                                       rotate=e.rotate_deg,
+                                                                       sharpness=str(self.opts.get("video_sharpness", "normale"))))
 
     def frame(self, t: float) -> np.ndarray:
         fr = self._reader().get_frame(t)
@@ -5077,7 +5220,7 @@ def detect_encoder(force_cpu: bool = False) -> str:
 
 def encoder_params(codec: str, preset: str, H: int, preview: bool, youtube: bool = False) -> List[str]:
     if codec == "libx264":
-        crf = "26" if preview else ("17" if youtube else "20")
+        crf = "26" if preview else ("17" if youtube else "18")
         return ["-preset", preset, "-crf", crf, "-profile:v", "high"]
     br = "60M" if youtube else ("45M" if H >= 2000 else "22M" if H >= 1400 else "12M" if H >= 1000 else "5M")
     if codec == "h264_nvenc":
@@ -5796,7 +5939,7 @@ def build_segments(entries: Sequence[TimelineEntry], args: argparse.Namespace, W
     for e in entries:
         e.display_place = place_label(e, detail)  # solo per il render, non finisce nel manifest
     opts = {"min_photo_dur": args.min_photo_dur, "max_photo_dur": args.max_photo_dur, "vertical_bg": args.vertical_bg,
-            "vertical_crop": args.vertical_crop, "straighten": True}
+            "vertical_crop": args.vertical_crop, "straighten": True, "video_sharpness": args.video_sharpness}
     if any(e.include and e.kind == "photo" and e.adj_skin > 0 for e in entries) and not face_finder(args.offline).available:
         LOG.warning("Visi non ammorbiditi: manca il rilevatore di volti")
     overlay = OverlayCache(W, H)
@@ -5943,6 +6086,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--place-detail", choices=list(PLACE_DETAIL_LEVELS), default="localita",
                    help="dettaglio del luogo nel video: localita (luogo+quartiere+citta+paese), quartiere, citta, paese")
     g.add_argument("--vertical-crop", type=float, default=0.12, help="crop sopra/sotto dei video verticali")
+    g.add_argument("--video-sharpness", choices=list(VIDEO_SHARPNESS), default="normale",
+                   help="nitidezza aggiunta ai video, piu' forte quando vengono ingranditi (le foto non cambiano)")
     g.add_argument("--no-chapters", action="store_true")
     g = p.add_argument_group("Audio")
     g.add_argument("--no-trim-silence", action="store_true")
