@@ -86,7 +86,7 @@ except Exception:  # pragma: no cover
     imageio_ffmpeg = None  # type: ignore
 
 APP_NAME = "MontaggioVacanze"
-APP_VERSION = "5.17.0"
+APP_VERSION = "5.18.0"
 MANIFEST_VERSION = 5
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -1163,7 +1163,7 @@ def ellipsize(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
 #  Modello dati
 # =============================================================================
 EDIT_FIELDS = ("rotate_deg", "straighten_deg", "adj_auto", "adj_shadows", "adj_exposure",
-               "adj_contrast", "adj_saturation", "adj_temperature", "adj_skin", "crop_rect")
+               "adj_contrast", "adj_saturation", "adj_temperature", "adj_sharpness", "adj_skin", "crop_rect")
 
 
 def normalize_crop_rect(v: Any) -> Optional[List[float]]:
@@ -1273,6 +1273,7 @@ class TimelineEntry:
     adj_contrast: float = 0.0
     adj_saturation: float = 0.0
     adj_temperature: float = 0.0
+    adj_sharpness: float = 0.0  # nitidezza, 0..1
     adj_skin: float = 0.0  # ammorbidisce la pelle dei visi, 0..1
     crop_rect: Optional[List[float]] = None  # ritaglio manuale [x, y, w, h] normalizzato, dopo rotazione/raddrizzamento
     # mappe
@@ -1317,13 +1318,14 @@ class TimelineEntry:
         e.rotate_deg = int(e.rotate_deg or 0) % 360
         if e.rotate_deg not in (0, 90, 180, 270):
             e.rotate_deg = int(round(e.rotate_deg / 90.0)) * 90 % 360
-        for k in ("straighten_deg", "adj_shadows", "adj_exposure", "adj_contrast", "adj_saturation", "adj_temperature", "adj_skin", "duration"):
+        for k in ("straighten_deg", "adj_shadows", "adj_exposure", "adj_contrast", "adj_saturation", "adj_temperature", "adj_sharpness", "adj_skin", "duration"):
             try:
                 setattr(e, k, float(getattr(e, k) or 0.0))
             except (TypeError, ValueError):
                 setattr(e, k, 0.0)
         e.adj_shadows = float(np.clip(e.adj_shadows, -0.5, 1.0))
         e.adj_skin = float(np.clip(e.adj_skin, 0.0, 1.0))
+        e.adj_sharpness = float(np.clip(e.adj_sharpness, 0.0, 1.0))
         for k in ("adj_exposure", "adj_contrast", "adj_saturation", "adj_temperature"):
             setattr(e, k, float(np.clip(getattr(e, k), -1.0, 1.0)))
         e.straighten_deg = float(np.clip(e.straighten_deg, -15.0, 15.0))
@@ -1683,8 +1685,10 @@ def find_faces_to_soften(img: np.ndarray) -> List[Dict[str, Any]]:
 
 
 def _soften_face(roi: np.ndarray, face_w: float, pts: np.ndarray, center: Tuple[float, float], size: Tuple[float, float],
-                 amount: float) -> np.ndarray:
-    """Ammorbidisce la pelle di un volto. roi RGB uint8, pts = occhio, occhio, naso, bocca, bocca (pixel della roi)."""
+                 amount: float) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Ammorbidisce la pelle di un volto. roi RGB uint8, pts = occhio, occhio, naso, bocca, bocca (pixel della roi).
+
+    Ritorna la roi e la maschera 0..1 della pelle toccata (None se non e' stata riconosciuta)."""
     h, w = roi.shape[:2]
     # dimensione di lavoro fissa: stesso aspetto nell'anteprima e nel video, a qualunque risoluzione
     k = min(1.0, 320.0 / face_w)
@@ -1721,7 +1725,7 @@ def _soften_face(roi: np.ndarray, face_w: float, pts: np.ndarray, center: Tuple[
         ellipse(e * 0.5 + m * 0.5, fw * 0.08, fw * 0.08, 1.0, cheeks)
     sel = lab[(cheeks > 0) & (keep < 0.5)]
     if len(sel) < 5:
-        return roi
+        return roi, None
     med = np.median(sel, axis=0)
     spread = np.maximum(np.median(np.abs(sel - med), axis=0) * 1.5, (30.0, 7.0, 7.0))
     dist = np.sqrt((((lab - med) / spread) ** 2).sum(axis=2))
@@ -1739,11 +1743,13 @@ def _soften_face(roi: np.ndarray, face_w: float, pts: np.ndarray, center: Tuple[
         delta = cv2.resize(delta, (w, h), interpolation=cv2.INTER_LINEAR)
         mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
         delta += 0.8 * (cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32) - f)
-    return np.clip(f + delta * (mask * a)[..., None] + 0.5, 0, 255).astype(np.uint8)
+    return np.clip(f + delta * (mask * a)[..., None] + 0.5, 0, 255).astype(np.uint8), mask
 
 
-def soften_faces(img: np.ndarray, amount: float) -> np.ndarray:
-    """Leviga la pelle dei visi (0 = niente, 1 = massimo) lasciando nitidi occhi, bocca, capelli e sfondo."""
+def soften_faces(img: np.ndarray, amount: float, skin: Optional[np.ndarray] = None) -> np.ndarray:
+    """Leviga la pelle dei visi (0 = niente, 1 = massimo) lasciando nitidi occhi, bocca, capelli e sfondo.
+
+    skin (float32, alto x largo come img), se dato, riceve la maschera 0..1 della pelle levigata."""
     amount = float(np.clip(amount, 0.0, 1.0))
     if amount < 0.005:
         return img
@@ -1758,8 +1764,36 @@ def soften_faces(img: np.ndarray, amount: float) -> np.ndarray:
         if out is img:
             out = img.copy()
         pts = np.array(face["points"], np.float64) * (w, h) - (x0, y0)
-        out[y0:y1, x0:x1] = _soften_face(out[y0:y1, x0:x1], bw, pts, (x + bw / 2 - x0, y + bh / 2 - y0), (bw, bh), amount)
+        out[y0:y1, x0:x1], mask = _soften_face(out[y0:y1, x0:x1], bw, pts, (x + bw / 2 - x0, y + bh / 2 - y0), (bw, bh), amount)
+        if skin is not None and mask is not None:
+            np.maximum(skin[y0:y1, x0:x1], mask, out=skin[y0:y1, x0:x1])
     return out
+
+
+def sharpen_image(img: np.ndarray, amount: float, protect: Optional[np.ndarray] = None) -> np.ndarray:
+    """Nitidezza (0 = niente, 1 = massimo): rafforza i dettagli della luminanza, non i colori.
+
+    Raggio proporzionale all'immagine, cosi' anteprima e video si somigliano. Le zone lisce (cielo, grana) restano
+    come sono e i bordi non superano di molto i toni vicini, per non creare aloni. protect 0..1 = zone da risparmiare.
+    """
+    amount = float(np.clip(amount, 0.0, 1.0))
+    if amount < 0.005:
+        return img
+    sigma = max(img.shape[:2]) / 1600.0
+    gain = 2.4 * amount
+    if sigma < 0.5:  # miniature: quel dettaglio e' piu' piccolo di un pixel
+        gain, sigma = gain * sigma / 0.5, 0.5
+    lum = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    detail = lum - cv2.GaussianBlur(lum, (0, 0), sigma)
+    energy = cv2.GaussianBlur(detail * detail, (0, 0), 2.0 * sigma)
+    energy *= energy
+    delta = detail * (gain * energy / (energy + 2.0 ** 4))
+    kernel = np.ones((2 * int(math.ceil(sigma)) + 1,) * 2, np.uint8)
+    over = 10.0 * amount  # quanto si puo' uscire dai toni vicini (su 255)
+    delta = np.clip(delta, cv2.erode(lum, kernel) - over - lum, cv2.dilate(lum, kernel) + over - lum)
+    if protect is not None:
+        delta *= 1.0 - protect
+    return np.clip(img.astype(np.float32) + delta[..., None] + 0.5, 0, 255).astype(np.uint8)
 
 
 def apply_photo_edits_and_enhance(img: np.ndarray, edits: Any = None, face_center=None, face_box=None,
@@ -1767,7 +1801,7 @@ def apply_photo_edits_and_enhance(img: np.ndarray, edits: Any = None, face_cente
     """Applica in modo non distruttivo i parametri del manifest (stesso codice per render e web app).
 
     Ordine: rotate_deg (90/180/270 + coordinate volti) -> straighten_deg (ritaglio sicuro) ->
-    crop_rect (ritaglio manuale) -> adj_skin (pelle dei visi) -> miglioramento automatico (adj_auto) -> ombre -> esposizione -> contrasto -> saturazione -> temperatura.
+    crop_rect (ritaglio manuale) -> adj_skin (pelle dei visi) -> miglioramento automatico (adj_auto) -> ombre -> esposizione -> contrasto -> saturazione -> temperatura -> nitidezza (tranne la pelle ammorbidita).
     Ritorna (immagine RGB uint8, face_center, face_box) con coordinate normalizzate aggiornate.
     """
     if is_v1 is None:
@@ -1783,7 +1817,12 @@ def apply_photo_edits_and_enhance(img: np.ndarray, edits: Any = None, face_cente
         out, fc, fb = rotate_and_crop_safe(out, st, fc, fb, return_coords=True)
     if crop:
         out, fc, fb = crop_normalized(out, _get_edit(edits, "crop_rect", None), fc, fb)
-    out = soften_faces(out, float(_get_edit(edits, "adj_skin", 0.0) or 0.0))
+    skin_amount = float(np.clip(_get_edit(edits, "adj_skin", 0.0) or 0.0, 0.0, 1.0))
+    sharp = float(_get_edit(edits, "adj_sharpness", 0.0) or 0.0)
+    skin = np.zeros(out.shape[:2], np.float32) if sharp > 0 and skin_amount > 0 else None
+    out = soften_faces(out, skin_amount, skin)
+    if skin is not None:
+        skin *= min(1.0, skin_amount * 2.0)
 
     auto = _get_edit(edits, "adj_auto", None)
     sh = float(_get_edit(edits, "adj_shadows", 0.0) or 0.0)
@@ -1793,7 +1832,7 @@ def apply_photo_edits_and_enhance(img: np.ndarray, edits: Any = None, face_cente
     te = float(_get_edit(edits, "adj_temperature", 0.0) or 0.0)
     need_color = (auto is True) or (auto is None and not is_v1) or any(abs(v) > 1e-4 for v in (sh, ex, co, sa, te))
     if not need_color:
-        return np.ascontiguousarray(out), fc, fb
+        return np.ascontiguousarray(sharpen_image(out, sharp, skin)), fc, fb
 
     f = out.astype(np.float32) / 255.0
     if auto is True:  # auto-levels Shotwell 0.5..99.5% al 45% + CLAHE morbido
@@ -1814,7 +1853,7 @@ def apply_photo_edits_and_enhance(img: np.ndarray, edits: Any = None, face_cente
     if abs(te) > 1e-4:
         t = float(np.clip(te, -1, 1))
         f = np.clip(f * np.array([1.0 + 0.12 * t, 1.0 + 0.02 * t, 1.0 - 0.12 * t], dtype=np.float32), 0.0, 1.0)
-    return np.ascontiguousarray((f * 255.0 + 0.5).astype(np.uint8)), fc, fb
+    return np.ascontiguousarray(sharpen_image((f * 255.0 + 0.5).astype(np.uint8), sharp, skin)), fc, fb
 
 
 def dhash_hex(img: np.ndarray) -> str:

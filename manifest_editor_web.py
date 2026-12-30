@@ -984,7 +984,7 @@ class ManifestHandler(BaseHTTPRequestHandler):
         p = Path(q.get("path", [""])[0])
         if not p.is_file() or p.suffix.lower() not in mv.PHOTO_EXTS | mv.RAW_EXTS:
             return self._err("File non trovato", 404)
-        geometry = {**(parse_edits(q) or {}), "adj_skin": 0.0}
+        geometry = {**(parse_edits(q) or {}), "adj_skin": 0.0, "adj_sharpness": 0.0}
         out, _fc, _fb = mv.apply_photo_edits_and_enhance(self.thumbs.base_image(p, 1600), geometry)
         self._json({"faces": len(mv.find_faces_to_soften(out)) if mv.face_finder().available else None})
 
@@ -1574,8 +1574,8 @@ function TD(s){
 })();
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const S={name:null,data:null,filter:"all",search:"",dirty:false,saveTimer:null,job:{since:0,poll:null},lb:{idx:-1,list:[]},mp3total:0,info:{}};
-const SLIDERS=[["straighten_deg",T("📐 Raddrizza"),-15,15,0.1,"°"],["adj_shadows",T("🌘 Ombre"),-0.5,1.0,0.01,""],["adj_exposure",T("☀ Esposizione"),-1,1,0.01,""],["adj_contrast",T("◐ Contrasto"),-1,1,0.01,""],["adj_saturation",T("🌈 Saturazione"),-1,1,0.01,""],["adj_temperature",T("🌡 Temperatura"),-1,1,0.01,""],["adj_skin",T("🙂 Ammorbidisci visi"),0,1,0.01,""]];
-const EDIT_KEYS=["rotate_deg","straighten_deg","adj_auto","adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature","adj_skin"];
+const SLIDERS=[["straighten_deg",T("📐 Raddrizza"),-15,15,0.1,"°"],["adj_shadows",T("🌘 Ombre"),-0.5,1.0,0.01,""],["adj_exposure",T("☀ Esposizione"),-1,1,0.01,""],["adj_contrast",T("◐ Contrasto"),-1,1,0.01,""],["adj_saturation",T("🌈 Saturazione"),-1,1,0.01,""],["adj_temperature",T("🌡 Temperatura"),-1,1,0.01,""],["adj_sharpness",T("🔍 Nitidezza"),0,1,0.01,""],["adj_skin",T("🙂 Ammorbidisci visi"),0,1,0.01,""]];
+const EDIT_KEYS=["rotate_deg","straighten_deg","adj_auto","adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature","adj_sharpness","adj_skin"];
 
 function toast(msg,ms=2600){const t=$("#toast");t.textContent=msg;t.style.display="block";clearTimeout(t._h);t._h=setTimeout(()=>t.style.display="none",ms);}
 async function api(path,opts){const r=await fetch(path,opts);const ct=r.headers.get("content-type")||"";const j=ct.includes("json")?await r.json():null;if(!r.ok||(j&&j.ok===false))throw new Error((j&&TD(j.error))||("HTTP "+r.status));return j;}
@@ -1736,7 +1736,7 @@ $("#btn-fit").onclick=()=>{
 
 // ---------- griglia ----------
 const hasCrop=e=>Array.isArray(e.crop_rect)&&e.crop_rect.length===4;
-const isEdited=e=>e.rotate_deg||hasCrop(e)||Math.abs(e.straighten_deg-(e.auto_tilt_deg||0))>0.01||e.adj_auto===true||e.adj_auto===false||["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature","adj_skin"].some(k=>Math.abs(+e[k]||0)>0.001)||(e.user_edits||[]).length>0;
+const isEdited=e=>e.rotate_deg||hasCrop(e)||Math.abs(e.straighten_deg-(e.auto_tilt_deg||0))>0.01||e.adj_auto===true||e.adj_auto===false||["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature","adj_sharpness","adj_skin"].some(k=>Math.abs(+e[k]||0)>0.001)||(e.user_edits||[]).length>0;
 function placeHtml(e){if(!e.city_name)return"";const t=(e.district?e.district+", ":"")+e.city_name;
   if(e.location_source==="dedotto_tempo")return `<span title="${T("Luogo dedotto da un altro media vicino nel tempo (questo file non ha GPS)")}">≈ ${esc(t)}</span>`;
   return `<span title="${esc([e.subdivision,e.device,e.gps_accuracy_m?T`precisione GPS ±${Math.round(e.gps_accuracy_m)} m`:""].filter(Boolean).join(" • "))}">${esc(t)}</span>`;}
@@ -1945,7 +1945,7 @@ $("#e-rl").onclick=()=>lbEdit(e=>{e.rotate_deg=((+e.rotate_deg||0)+270)%360;addE
 $("#e-rr").onclick=()=>lbEdit(e=>{e.rotate_deg=((+e.rotate_deg||0)+90)%360;addEdit(e,"rotate_deg");dropCropOnRotate(e);});
 $("#e-auto").onclick=()=>lbEdit(e=>{e.adj_auto=e.adj_auto===true?null:true;addEdit(e,"adj_auto");});
 $("#e-noauto").onchange=ev=>lbEdit(e=>{e.adj_auto=ev.target.checked?false:null;addEdit(e,"adj_auto");});
-$("#e-reset").onclick=()=>lbEdit(e=>{e.rotate_deg=0;e.straighten_deg=0;e.adj_auto=null;["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature","adj_skin"].forEach(k=>e[k]=0);EDIT_KEYS.forEach(k=>addEdit(e,k));e.crop_rect=null;addEdit(e,"crop_rect");});
+$("#e-reset").onclick=()=>lbEdit(e=>{e.rotate_deg=0;e.straighten_deg=0;e.adj_auto=null;["adj_shadows","adj_exposure","adj_contrast","adj_saturation","adj_temperature","adj_sharpness","adj_skin"].forEach(k=>e[k]=0);EDIT_KEYS.forEach(k=>addEdit(e,k));e.crop_rect=null;addEdit(e,"crop_rect");});
 const origBtn=$("#e-orig");
 const showOrig=on=>{const e=curLB(),img=$("#lb-img");if(e&&img)img.src=thumbUrl(e,1600,on);};
 origBtn.addEventListener("mousedown",()=>showOrig(true));origBtn.addEventListener("touchstart",ev=>{ev.preventDefault();showOrig(true);});
