@@ -227,7 +227,7 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
   rotazione automatica: niente stretch né rotazioni sbagliate. Pool di lettori riutilizzabili.
 - Video verticali restano verticali, con crop sopra/sotto `--vertical-crop` (default 0.12).
 - (v5.19) **Colore dei video**: `video_color()` legge matrice, primarie e transfer dalla riga dello stream; HLG, PQ e Display P3
-  passano in BT.709 con una tabella 3D (`convert_to_bt709` → `.cube` in cache → filtro `lut3d`): bianco HDR 203 nit, alte luci
+  passano in BT.709 con una tabella 3D (`convert_to_bt709` → `.cube` in cache → filtro `lut3d`): bianco HDR 340 nit (con 203 il cielo degli iPhone usciva quasi bianco), alte luci
   compresse fino a 1000 nit, colori fuori gamma desaturati senza cambiare tinta. HD senza indicazioni = BT.709 (non BT.601).
   Stessi filtri (`video_convert_filters`) per render, fotogramma di analisi e miniature.
 - (v5.19) **Definizione**: Lanczos, poi `unsharp` sulla sola luminanza con intensità legata all'ingrandimento

@@ -3365,7 +3365,9 @@ _RE_VCOLOR = re.compile(r"(yuvj?\d{3}p\w*|nv12|p010\w*)\(([^()]*)\)")
 _COLOR_MATRICES = {"bt709": "bt709", "bt2020nc": "bt2020", "bt2020c": "bt2020", "smpte170m": "smpte170m", "bt470bg": "smpte170m",
                    "fcc": "fcc", "smpte240m": "smpte240m"}
 _LUT_SIZE = 49
-_LUT_VERSION = 1
+_LUT_VERSION = 2
+# BT.2408 mette il bianco a 203 nit, ma gli iPhone registrano piu' chiaro: con 203 cielo e nuvole vere uscivano quasi bianchi
+HDR_WHITE_NITS = 340.0
 _LUT_LOCK = threading.Lock()
 _VIDEO_COLOR_CACHE: Dict[Tuple[str, float], "VideoColor"] = {}
 
@@ -3428,7 +3430,7 @@ def convert_to_bt709(rgb: np.ndarray, kind: str) -> np.ndarray:
         else:
             q = v ** (1 / 78.84375)
             nits = 10000.0 * (np.maximum(q - 0.8359375, 0.0) / (18.8515625 - 18.6875 * q)) ** (1 / 0.1593017578125)
-        lin = nits / 203.0  # 203 nit = bianco di riferimento HDR (BT.2408)
+        lin = nits / HDR_WHITE_NITS
         to709 = np.array([[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]])
     lin = lin @ (to709 / to709.sum(axis=1, keepdims=True)).T  # i grigi restano grigi
     luma = np.maximum(lin @ np.array([0.2126, 0.7152, 0.0722]), 0.0)[..., None]
@@ -3436,7 +3438,7 @@ def convert_to_bt709(rgb: np.ndarray, kind: str) -> np.ndarray:
     lin = luma + (lin - luma) * np.where(low < 0, luma / np.maximum(luma - low, 1e-12), 1.0)
     if kind != "p3":  # sotto il ginocchio la luce resta com'e', sopra le alte luci sono compresse fino a 1000 nit
         knee = 0.5
-        peak = (1000.0 / 203.0 - knee) / (1.0 - knee)
+        peak = (1000.0 / HDR_WHITE_NITS - knee) / (1.0 - knee)
 
         def curve(x: np.ndarray) -> np.ndarray:
             u = np.clip((x - knee) / (1.0 - knee), 0.0, peak)

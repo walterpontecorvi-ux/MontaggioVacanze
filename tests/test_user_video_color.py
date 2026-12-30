@@ -102,7 +102,7 @@ def test_hdr_tone_curve():
         assert np.ptp(out, axis=1).max() < 1e-3 and np.all(np.diff(out[:, 0]) >= -1e-9)  # grigi neutri, mai invertiti
         assert out[0, 0] == 0 and out[-1, 0] == pytest.approx(1.0, abs=0.01)
     white = mv.convert_to_bt709(np.full((1, 3), 0.75), "hlg")[0, 0]
-    assert 0.82 < white < 0.95  # il bianco normale resta chiaro ma lascia spazio alle alte luci
+    assert 0.74 < white < 0.88  # il bianco normale resta chiaro ma lascia spazio alle alte luci
 
 
 def test_hdr_is_more_saturated_than_before():
