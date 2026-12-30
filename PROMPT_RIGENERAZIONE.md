@@ -216,7 +216,7 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
   Le analisi in cache senza `tilt_algo` = `TILT_ALGO_VERSION` ricalcolano solo l'inclinazione.
 - Editor non distruttivo letto dal manifest: `rotate_deg` (0/90/180/270), `straighten_deg` (±15),
   `adj_auto` (None/True/False), `adj_shadows` (−0.5…1), `adj_exposure`, `adj_contrast`, `adj_saturation`,
-  `adj_temperature` (−1…1), `adj_skin` (0…1). Auto = livelli automatici morbidi + CLAHE leggero. Le ombre schiariscono i toni scuri
+  `adj_temperature` (−1…1), `adj_sharpness` e `adj_skin` (0…1). Auto = livelli automatici morbidi + CLAHE leggero. Le ombre schiariscono i toni scuri
   senza toccare le alte luci. Le coordinate del volto vanno trasformate coerentemente con rotazione e ritaglio.
   La stessa funzione (`apply_photo_edits_and_enhance`) serve sia al render sia all'anteprima della web app.
 - Ken Burns con easing sinusoidale e safe-frame che tiene il volto in quadro.
@@ -340,7 +340,7 @@ i valori: rotazione al multiplo di 90 più vicino, cursori nei loro intervalli):
   normalizzato, `face_box` [x,y,w,h] normalizzato, `dhash`, `auto_tilt_deg`;
 - video: `video_duration`, `video_start`, `video_end`, `has_audio`;
 - editor: `rotate_deg`, `straighten_deg`, `adj_auto`, `adj_shadows`, `adj_exposure`, `adj_contrast`,
-  `adj_saturation`, `adj_temperature`, `adj_skin`;
+  `adj_saturation`, `adj_temperature`, `adj_sharpness`, `adj_skin`;
 - mappe: `map_from`, `map_to` (`{name, lat, lon, country}`), `distance_km`.
 - `resolved_path(media_dir)`: se `path` non esiste prova `media_dir/rel_path` (cartelle spostate).
 
@@ -431,6 +431,10 @@ Interfaccia (tutto in italiano):
   dimensione di lavoro fissa (volto ≤ 320 px, così anteprima e render coincidono), maschera sfumata = ellisse del viso ×
   somiglianza Lab col colore delle guance, meno occhi, sopracciglia, narici e bocca (dai 5 punti di YuNet).
   `/api/faces` conta i visi adatti; se sono zero il pannello lo scrive sotto i cursori.
+- (v5.18) **🔍 Nitidezza** (solo foto, `adj_sharpness`): `sharpen_image`, ultimo passo dopo i colori. Maschera di contrasto sulla
+  sola luminanza con sigma = lato lungo / 1600 (anteprima e render coincidono), pesata con l'energia locale del dettaglio
+  (cielo e grana restano come sono) e limitata a minimo/massimo locali ± 10 toni (niente aloni). La maschera della pelle
+  restituita da `soften_faces` esclude i visi ammorbiditi (del tutto da `adj_skin` 0,5 in su).
 - (v5.10) **Lingua dell'interfaccia** dal browser: `pick_language(Accept-Language)` sceglie tra italiano (testi nel codice)
   e i cataloghi `lingue/<codice>.json`, inglese come ripiego, italiano senza header; `?lang=xx` forza. Nella pagina
   `T("…")`/`` T`…${x}` `` per i testi (sezione `ui`, chiave = testo italiano con `{0}`), `TD(…)` per i testi italiani
