@@ -171,7 +171,7 @@ Tutte le opzioni: `python montaggio_vacanze.py --help`.
 - Badge live sull'output (`✓ Nuovo file` / `⚠ Esiste già`), **▶ Apri MP4**, conferma prima di sovrascrivere
   (`Sovrascrivi` / `Usa _v2.mp4` / `Annulla`).
 - Durata MP3 live e **⏱ Adatta foto MP3 (3-5s)**; salvataggio automatico con backup `.bak`.
-- Griglia con barra `✓ NEL VIDEO` / `✕ ESCLUSA`, filtri con contatori, ricerca, azioni sui visibili, località e durata
+- Griglia con barra `✓ NEL VIDEO` / `✕ ESCLUSA`, filtri con contatori, ricerca, azioni su tutte le schede mostrate, località e durata
   modificabili sul posto.
 - Lightbox con editor stile Shotwell (rotazioni, Auto, Originale tenendo premuto, cursori con doppio clic per azzerare,
   Ripristina, ✂ Ritaglia con proporzioni libere/16:9/4:3/3:2/1:1/9:16) e anteprima calcolata dal server con lo stesso
@@ -190,9 +190,9 @@ Tutte le opzioni: `python montaggio_vacanze.py --help`.
   per ricalcolare le mappe tra le tappe serve **✨ Nuova timeline**. Da riga di comando: `--time-offset "Canon EOS 200D=+1h"`.
 - **⛔ Filtro media** (v5.7): sceglie quali media entrano nel video senza toccarli uno a uno. Si imposta il
   **periodo** (dal/al, ora facoltativa), si escludono **giorni** con un clic, **fasce orarie**, **fotocamere/telefoni**,
-  **foto o video**, **sottocartelle** e, se serve, i media **senza data**; il riepilogo dice subito quanti restano. Le
-  schede fuori filtro hanno la barra arancione **⛔ FUORI FILTRO** con il motivo, e il filtro «Fuori filtro» le mostra
-  tutte; **+ Forza** ne mette una nel video comunque. Il filtro è salvato nel progetto (`media_filter`; per file
+  **foto o video**, **sottocartelle** e, se serve, i media **senza data**; il riepilogo dice subito quanti restano. Con il
+  filtro attivo la griglia, i contatori e la ricerca mostrano **solo i media che ci rientrano** (v5.20); gli altri restano nel
+  progetto e si trovano nella vista «Fuori filtro», con la barra arancione **⛔ FUORI FILTRO** e il motivo; **+ Forza** ne mette una nel video comunque. Il filtro è salvato nel progetto (`media_filter`; per file
   `filter_override`), vale per anteprime e render, usa l'orario corretto 🕒 e si può cambiare o togliere quando si
   vuole. Dopo averlo cambiato: **⏱ Adatta foto MP3** ricalcola le durate, **✨ Nuova timeline** ripesca, in un nuovo progetto, le
   foto scartate per la durata della musica e rifà le mappe solo sui media rimasti. Da riga di comando: `--date-from

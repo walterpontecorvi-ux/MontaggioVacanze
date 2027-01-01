@@ -1364,8 +1364,8 @@ header .render{margin-left:auto}
       <div class="filters" id="filters"></div>
       <div class="row" style="margin-top:8px">
         <input type="text" id="search" placeholder="🔍 Cerca per nome, luogo, nota…" class="grow">
-        <button id="bulk-in">✓ Includi visibili</button><button id="bulk-out">✕ Escludi visibili</button>
-        <label class="mute">Durata visibili</label><input type="number" id="bulk-dur" step="0.5" min="1" max="30" value="4"><button id="bulk-dur-btn">Applica</button>
+        <button id="bulk-in" title="Mette nel video tutte le schede mostrate qui sotto, con la vista e la ricerca attuali">✓ Includi mostrati</button><button id="bulk-out" title="Toglie dal video tutte le schede mostrate qui sotto, con la vista e la ricerca attuali">✕ Escludi mostrati</button>
+        <label class="mute">Durata dei mostrati</label><input type="number" id="bulk-dur" step="0.5" min="1" max="30" value="4"><button id="bulk-dur-btn">Applica</button>
         <button id="btn-times" title="Correggi data/ora di una fotocamera con l'orologio sbagliato e riordina la timeline">🕒 Orari fotocamere</button>
         <button id="btn-filter" title="Scegli quali media entrano nel video: periodo, giorni, fasce orarie, fotocamere, tipo, cartelle">⛔ Filtro media</button>
       </div>
@@ -1479,7 +1479,7 @@ header .render{margin-left:auto}
 
 <div class="modal" id="m-filter"><div class="box" style="max-width:760px">
   <h2>⛔ Filtro media: scegli cosa entra nel video</h2>
-  <p class="mute" style="margin-top:0">I media fuori filtro <b>non entrano nel video</b> ma restano nel progetto: puoi cambiare o togliere il filtro quando vuoi. Le date usano l'orario corretto (🕒). Un singolo file resta sempre forzabile nel video dalla sua scheda.</p>
+  <p class="mute" style="margin-top:0">I media fuori filtro <b>non entrano nel video</b> e non compaiono nella griglia, ma restano nel progetto (vista «Fuori filtro»): puoi cambiare o togliere il filtro quando vuoi. Le date usano l'orario corretto (🕒). Un singolo file resta sempre forzabile nel video dalla sua scheda.</p>
   <label><input type="checkbox" id="fl-on" checked> Filtro attivo</label>
   <h3>📅 Periodo da includere</h3>
   <div class="frow">Dal <input type="date" id="fl-from-d"><input type="time" id="fl-from-t" title="ora (facoltativa)"> al <input type="date" id="fl-to-d"><input type="time" id="fl-to-t" title="ora (facoltativa, inclusa)"><button id="fl-per-clear" title="Nessun limite di periodo">✕ tutto il periodo</button></div>
@@ -1748,13 +1748,15 @@ function placeHtml(e){if(!e.city_name)return"";const t=(e.district?e.district+",
   if(e.location_source==="dedotto_tempo")return `<span title="${T("Luogo dedotto da un altro media vicino nel tempo (questo file non ha GPS)")}">≈ ${esc(t)}</span>`;
   return `<span title="${esc([e.subdivision,e.device,e.gps_accuracy_m?T`precisione GPS ±${Math.round(e.gps_accuracy_m)} m`:""].filter(Boolean).join(" • "))}">${esc(t)}</span>`;}
 const FILTERS=[["all",T("Tutti"),e=>true],["in",T("Nel video"),e=>inVideo(e)],["out",T("Escluse"),e=>!inVideo(e)],["flt",T("Fuori filtro"),e=>!!filterReason(e)],["smile",T("Sorrisi"),e=>e.smile_score>=0.5],["animal",T("Animali"),e=>e.animal_prob>=0.4],["mod",T("Modificate"),isEdited],["video","Video",e=>e.kind==="video"],["map",T("Mappe"),e=>e.kind==="map"],["note",T("Note"),e=>!!(e.note||"").trim()],["time",T("Orario corretto"),e=>timeCorrected(e)]];
+// con il filtro media attivo ogni vista mostra solo cio' che rientra nel filtro; il resto sta in "Fuori filtro"
+const inView=(k,f)=>e=>f(e)&&(k==="flt"||(!filterReason(e)&&!filterOrphan(e)));
 function visible(){
-  const f=FILTERS.find(x=>x[0]===S.filter)[2];const q=S.search.toLowerCase();
+  const [k,,fn]=FILTERS.find(x=>x[0]===S.filter),f=inView(k,fn);const q=S.search.toLowerCase();
   return S.data.entries.filter(e=>f(e)&&(!q||[e.rel_path,e.location_name,e.note,e.ai_note,TD(e.note),TD(e.ai_note),e.city_name].join(" ").toLowerCase().includes(q)));
 }
 function renderFilters(){
   updFilterBtn();
-  $("#filters").innerHTML=FILTERS.filter(([k])=>k!=="flt"||filterActive(S.data.media_filter)||S.filter==="flt").map(([k,l,f])=>`<button data-f="${k}" class="${S.filter===k?"on":""}">${l}<span class="cnt">${S.data.entries.filter(f).length}</span></button>`).join("");
+  $("#filters").innerHTML=FILTERS.filter(([k])=>k!=="flt"||filterActive(S.data.media_filter)||S.filter==="flt").map(([k,l,f])=>`<button data-f="${k}" class="${S.filter===k?"on":""}">${k==="all"&&S._flt?T("Nel filtro"):l}<span class="cnt">${S.data.entries.filter(inView(k,f)).length}</span></button>`).join("");
   document.querySelectorAll("#filters button").forEach(b=>b.onclick=()=>{S.filter=b.dataset.f;render();});
 }
 function editQuery(e,orig){
@@ -1785,6 +1787,7 @@ function render(){
   if(!S.data)return;syncFilterCache();renderFilters();estimate();
   const vis=visible();const idx=new Map(S.data.entries.map((e,i)=>[e,i]));
   $("#grid").innerHTML=vis.map(e=>cardHtml(e,idx.get(e))).join("")||`<div class="mute">${T("Nessun elemento per questo filtro.")}</div>`;
+  $("#bulk-in").textContent=T`✓ Includi mostrati (${vis.length})`;$("#bulk-out").textContent=T`✕ Escludi mostrati (${vis.length})`;
 }
 function addEdit(e,f){e.user_edits=e.user_edits||[];if(!e.user_edits.includes(f))e.user_edits.push(f);}
 function setInclude(e,inc,override=true){
@@ -1807,8 +1810,7 @@ $("#grid").addEventListener("change",ev=>{
   if(ev.target.dataset.act==="dur"){const v=Math.max(0.5,Math.min(60,+ev.target.value||0));e.duration=v;addEdit(e,"duration");markDirty();estimate();}
 });
 $("#search").addEventListener("input",ev=>{S.search=ev.target.value;clearTimeout(S._st);S._st=setTimeout(render,180);});
-$("#bulk-in").onclick=()=>{const ov=S.filter==="flt";visible().forEach(e=>setInclude(e,true,ov));markDirty();render();
-  if(!ov&&visible().some(e=>filterReason(e)))toast(T("I media fuori filtro restano fuori: per forzarli usa la vista «Fuori filtro» o cambia il filtro."),4500);};
+$("#bulk-in").onclick=()=>{const ov=S.filter==="flt";visible().forEach(e=>setInclude(e,true,ov));markDirty();render();};
 $("#bulk-out").onclick=()=>{visible().forEach(e=>setInclude(e,false));markDirty();render();};
 $("#bulk-dur-btn").onclick=()=>{const v=+$("#bulk-dur").value;if(!(v>0))return;visible().filter(e=>e.kind!=="video").forEach(e=>{e.duration=v;addEdit(e,"duration");});markDirty();render();};
 
@@ -2294,8 +2296,17 @@ function filterReason(e,f){
   for(const r of f.exclude_ranges){const a=fBound(r.from,false),b=fBound(r.to,true);if((!a||t>=a.slice(0,19))&&(!b||t<=b))return`fascia esclusa ${a?fmtB(a).slice(0,11):"…"}${a?fmtB(a).slice(11):""}–${b?fmtB(b).slice(11):"…"}`;}
   return"";
 }
-const inVideo=e=>e.include&&!filterReason(e);
-function syncFilterCache(){S._flt=S.data&&filterActive(S.data.media_filter)?normFilter(S.data.media_filter):null;}
+// mappe automatiche senza media nel filtro prima o dopo: il render le salta (drop_orphan_auto_maps)
+function orphanMaps(){
+  const out=new Set();let seen=false,wait=null;
+  S.data.entries.forEach(e=>{
+    if(e.kind==="map"){wait=null;if(!e.map_manual){out.add(e);if(seen)wait=e;}}
+    else if(!filterReason(e)){seen=true;if(wait){out.delete(wait);wait=null;}}
+  });return out;
+}
+const filterOrphan=e=>!!S._orph&&S._orph.has(e);
+const inVideo=e=>e.include&&!filterReason(e)&&!filterOrphan(e);
+function syncFilterCache(){S._flt=S.data&&filterActive(S.data.media_filter)?normFilter(S.data.media_filter):null;S._orph=S._flt?orphanMaps():null;}
 function updFilterBtn(){syncFilterCache();const b=$("#btn-filter");if(!b)return;const n=S._flt?S.data.entries.filter(e=>filterReason(e)).length:0;
   b.classList.toggle("on",!!S._flt);b.textContent=S._flt?T`⛔ Filtro media (${n} fuori)`:T("⛔ Filtro media");}
 const FL={f:null};
@@ -2342,12 +2353,12 @@ $("#fl-per-clear").onclick=()=>{["#fl-from-d","#fl-from-t","#fl-to-d","#fl-to-t"
 $("#fl-addrange").onclick=()=>{const ts=mediaTimeline().map(e=>e.timestamp).filter(Boolean).sort();const d=(ts[0]||"").slice(0,10);flRangeRow({from:d?d+"T12:00":"",to:d?d+"T14:00":""});flRender();};
 function flDone(msg){closeModal("m-filter");markDirty();syncFilterCache();
   const n=S.data.entries.filter(e=>filterReason(e)).length;render();
-  toast(msg||(S._flt?T`Filtro applicato: ${n} media fuori filtro. Premi «⏱ Adatta foto MP3» per ricalcolare le durate, oppure ✨ Nuova timeline per ripescare in un nuovo progetto le foto scartate per la musica e rifare le mappe.`:T("Filtro disattivato.")),7000);}
+  toast(msg||(S._flt?T`Filtro applicato: ${n} media fuori filtro, ora nascosti (li trovi nella vista «Fuori filtro»). Premi «⏱ Adatta foto MP3» per ricalcolare le durate, oppure ✨ Nuova timeline per ripescare in un nuovo progetto le foto scartate per la musica e rifare le mappe.`:T("Filtro disattivato.")),7000);}
 $("#fl-apply").onclick=()=>{flRead();const f=normFilter(FL.f);
   for(const r of f.exclude_ranges)if(r.from&&r.to&&r.from>r.to){toast(T("Una fascia oraria finisce prima di iniziare"),4000);return;}
   if(f.date_from&&f.date_to&&fBound(f.date_from,false)>fBound(f.date_to,true)){toast(T("Il periodo finisce prima di iniziare"),4000);return;}
   if(filterActive({...f,enabled:true}))S.data.media_filter=f;else delete S.data.media_filter;
-  if(S.filter==="flt"&&!filterActive(S.data.media_filter))S.filter="all";flDone();};
+  if(S.filter==="flt")S.filter="all";flDone();};
 $("#fl-clear").onclick=()=>{delete S.data.media_filter;if(S.filter==="flt")S.filter="all";flDone(T("Filtro rimosso: contano solo le tue scelte su ogni file."));};
 
 // ---------- opzioni cartella media (sottocartelle / RAW) ----------

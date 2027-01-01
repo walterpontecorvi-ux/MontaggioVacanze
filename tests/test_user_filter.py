@@ -125,7 +125,7 @@ def test_web_has_filter_ui_and_counts(tmp_path):
         with urllib.request.urlopen(base + "/", timeout=30) as r:
             html = r.read().decode()
         for s in ("⛔ Filtro media", "Fuori filtro", "FUORI FILTRO", "Periodo da includere", "Fasce orarie da escludere",
-                  "Fotocamere / telefoni", "Escludi i media senza data", "Rimuovi filtro", "filter_override"):
+                  "Fotocamere / telefoni", "Escludi i media senza data", "Rimuovi filtro", "filter_override", "Includi mostrati", "Nel filtro"):
             assert s in html, s
     finally:
         srv.shutdown()
