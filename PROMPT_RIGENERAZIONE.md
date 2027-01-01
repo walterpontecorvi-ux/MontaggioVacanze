@@ -419,8 +419,8 @@ Interfaccia (tutto in italiano):
 - Durata MP3 live e pulsante **⏱ Adatta foto MP3 (3-5s)** che distribuisce le durate delle foto per coprire la musica.
 - Salvataggio automatico (debounce) con indicatore di stato.
 - Griglia di card con barra `✓ NEL VIDEO` / `✕ ESCLUSA` cliccabile, filtri con contatori (tutte, incluse, escluse,
-  foto, video, mappe, con volti, senza GPS, dedotte ≈ ...), ricerca testuale, azioni sui visibili (includi/escludi
-  tutti), località e durata modificabili sul posto (ogni modifica aggiunge il campo a `user_edits`). Le card
+  foto, video, mappe, con volti, senza GPS, dedotte ≈ ...), ricerca testuale, azioni sulle schede mostrate (includi/escludi
+  mostrati, con il numero), località e durata modificabili sul posto (ogni modifica aggiunge il campo a `user_edits`). Le card
   mostrano luogo (con `≈` se dedotto), data, dispositivo, note e motivo AI di esclusione.
 - Lightbox con navigazione ← → Spazio (includi/escludi) Esc, player per i video, ed **editor foto stile Shotwell**:
   rotazioni ±90°, Auto, "Originale" tenendo premuto il pulsante, cursori Raddrizza/Esposizione/Contrasto/Saturazione/
@@ -468,7 +468,9 @@ Interfaccia (tutto in italiano):
   rimaste senza media prima o dopo. CLI `--date-from`, `--date-to`, `--exclude-day` (ripetibile). Web: pulsante
   "⛔ Filtro media (N fuori)", modale con periodo (date + ora facoltativa), chip dei giorni con conteggi (clic = escludi),
   fasce `datetime-local`, chip fotocamere / tipo / cartelle, "Escludi i media senza data", riepilogo live, Applica /
-  Rimuovi filtro; schede con barra "⛔ FUORI FILTRO" + "+ Forza" e motivo nella nota; filtro rapido "Fuori filtro";
+  Rimuovi filtro; schede con barra "⛔ FUORI FILTRO" + "+ Forza" e motivo nella nota; filtro rapido "Fuori filtro"; con il filtro attivo tutte
+  le altre viste (contatori e ricerca compresi, "Tutti" diventa "Nel filtro") nascondono i media fuori filtro e le mappe
+  automatiche rimaste orfane;
   `inVideo(e) = include && !filterReason(e)` usato per conteggi, stima e "Adatta foto MP3"; `/api/manifests` conta
   gli elementi nel video con lo stesso filtro (`count_in_video`). Test in `tests/test_user_filter.py`.
 - Pulsante Analisi; nella barra in alto un solo menu formato (360p e 720p = anteprime, non salvate nel progetto; 1080p, 2K, 4K, YouTube =
