@@ -235,7 +235,7 @@ toccare chiavi e segnaposto `{0}`. Chi aggiunge un testo all'interfaccia lo scri
 
 ## Cache e file scaricati
 
-Tutto in `~/.cache/montaggio_vacanze_geodb/` (cambiabile con la variabile `MONTAGGIO_CACHE_DIR`): `scan_cache_v5.sqlite`,
+Tutto in `~/.cache/montaggio_vacanze_claude/` (cambiabile con la variabile `MONTAGGIO_CACHE_DIR`): `scan_cache_v5.sqlite`,
 `geonames_it.sqlite`, `osm_poi_cache.sqlite`, GeoJSON Natural Earth, modelli ONNX in `models/`, miniature in
 `web_thumbs_v3/`. Senza rete il programma funziona comunque: le etichette diventano coordinate, le mappe restano senza
 sagome dei Paesi e l'analisi AI si limita a nitidezza ed esposizione.
