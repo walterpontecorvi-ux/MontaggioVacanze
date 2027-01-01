@@ -1,7 +1,11 @@
 # Prompt: rigenerare da zero "MontaggioVacanze & Manifest Studio"
 
-> Copia tutto il testo sotto la riga in un nuovo agente AI di programmazione. È autosufficiente: non serve
-> avere il codice originale. Versione di riferimento dell'app: **5.7.0**, formato manifest **5**.
+> Versione di riferimento dell'app: **5.20.0**, formato manifest **5**.
+>
+> **Come usarlo.** Serve un agente di programmazione che possa creare file ed eseguire comandi (non una semplice chat).
+> Metti in una cartella vuota questo file, `tests/`, `lingue/en.json` e, se ci sono, le immagini in `schermate/`, poi
+> chiedi all'agente di seguire questo documento dalla sezione 0. Il solo testo basta per un'app equivalente; i test
+> e il catalogo delle traduzioni servono perché nomi, comportamento e interfaccia siano gli stessi dell'originale.
 
 ---
 
@@ -19,32 +23,40 @@ Regole:
   `cv2.CascadeClassifier` può non esistere: il codice non deve mai dipendere da Haar).
 - Il programma deve funzionare **anche senza rete**: ogni download o richiesta online è facoltativo e degrada
   con eleganza (etichette = coordinate, mappe senza sagome dei Paesi, AI limitata a nitidezza/esposizione).
-- Consegna esattamente questi file, nella stessa cartella:
+- **File già forniti**: se nella cartella trovi `tests/` e `lingue/en.json`, sono quelli dell'app originale. Non
+  modificarli, non saltarne nessuno e non indebolirli: sono il contratto da rispettare (nomi di funzioni, id degli
+  elementi della pagina, testi). In caso di dubbio tra questo documento e un test, vale il test. Se mancano, scrivili tu.
+  `schermate/` mostra l'aspetto dell'interfaccia; le schermate vengono da versioni tra la 5.15 e la 5.20, vale il testo.
+- Consegna questi file, nella stessa cartella:
 
 | File | Ruolo |
 |---|---|
 | `montaggio_vacanze.py` | Motore CLI: scansione, metadati, geolocalizzazione, analisi AI, deduplicazione, rendering MP4 |
 | `manifest_editor_web.py` | Web app locale (solo standard library + le librerie del motore) per progetti, selezione media ed editor foto |
+| `lingue/en.json` | Traduzione inglese dell'interfaccia web (sezioni `ui` e `data`, chiave = testo italiano) |
 | `setup_venv.sh` | Crea/aggiorna `.venv` accanto allo script e verifica tutte le dipendenze |
 | `install_systemd_service.sh` | Installa la web app come servizio systemd sempre attivo |
-| `tests/test_smoke.py` | Test pytest offline di tutte le funzioni critiche |
+| `tests/` | Test pytest offline di tutte le funzioni critiche (`test_smoke.py` + un `test_user_*.py` per funzione) |
+| `.gitignore` | Esclude `.venv`, cache Python, progetti, video e log |
 | `README.md` | Documentazione in italiano |
 
 Lavora per passi: prima il motore e i suoi test, poi la web app, poi gli script, infine il README. Esegui i test
 dopo ogni blocco e non dichiarare finito finché `python -m pytest -q tests/` non passa tutto.
 
-## 1. Contesto di installazione (importante)
+## 1. Contesto di installazione
 
-- Macchina di destinazione: un mini PC Linux con systemd, cartella `/home/walter/scripts/VideoVacanzeClaude`.
-- La web app nuova ascolta di default sulla **porta 8092**.
-- Sulla stessa macchina esiste già una **vecchia app, "MontaVideo-Gemini", come servizio systemd separato sulla
-  porta 8088**. Non va toccata: niente stesso nome di servizio, niente stessa porta, niente file in comune.
-  Il nuovo servizio si chiama di default `manifest-studio.service`.
+- Uso tipico: un mini PC Linux con systemd, sempre acceso, raggiunto dal browser di PC e tablet della rete locale.
+- La web app ascolta di default sulla **porta 8090**. Il servizio si chiama di default `manifest-studio`.
+- Il codice sta in una cartella git; progetti, video e dati stanno fuori (`~/MontaggioVacanze-dati/progetti`).
+- Gli stessi progetti si usano su più PC con percorsi diversi (vedi "Percorsi portabili").
 
 ## 2. Dipendenze (`setup_venv.sh`)
 
 Pacchetti pip: `moviepy>=2.0.0`, `opencv-python-headless`, `pillow`, `pillow-heif`, `numpy`, `scipy`,
-`timezonefinder`, `babel`, `imageio`, `imageio-ffmpeg`, più `pytest` (salvo `--no-tests`).
+`timezonefinder`, `babel`, `imageio`, `imageio-ffmpeg`, più `pytest` (salvo `--no-tests`). Facoltativi, senza far fallire
+lo script: `rawpy`, `exifread`. Versioni con cui la 5.20.0 passa tutti i test (Python 3.13): moviepy 2.2.1,
+opencv-python-headless 5.1.0, pillow 11.3.0, pillow-heif 1.8.1, numpy 2.6.0, scipy 1.18.1, timezonefinder 9.3.0,
+babel 2.19.0, imageio-ffmpeg 0.8.2, pytest 9.2.0.
 
 Lo script (`set -euo pipefail`):
 - opzioni `--upgrade`, `--python PERCORSO`, `--with-tests` (default), `--no-tests`, `-h`; variabile `VENV_DIR`;
@@ -60,14 +72,15 @@ Lo script (`set -euo pipefail`):
 
 ## 3. Cache
 
-Tutto sotto `~/.cache/montaggio_vacanze_geodb/`, sovrascrivibile con la variabile d'ambiente
+Tutto sotto `~/.cache/montaggio_vacanze_claude/`, sovrascrivibile con la variabile d'ambiente
 `MONTAGGIO_CACHE_DIR` (i test la usano per una cache isolata): `scan_cache_v5.sqlite` (cache della scansione per
 percorso+dimensione+mtime), `geonames_it.sqlite`, `osm_poi_cache.sqlite`, GeoJSON Natural Earth, modelli ONNX in
-`models/`, miniature della web app in `web_thumbs_v3/`.
+`models/`, miniature della web app in `web_thumbs_v3/`. (Una vecchia cache in `~/.cache/montaggio_vacanze_geodb/` può
+essere copiata al primo avvio, solo per i file compatibili: `seed_cache_from_legacy`; facoltativo in una nuova installazione.)
 
 ## 4. Il motore `montaggio_vacanze.py`
 
-Costanti: `APP_NAME="MontaggioVacanze"`, `APP_VERSION="5.7.0"`, `MANIFEST_VERSION=5`, transizione 0.8 s,
+Costanti: `APP_NAME="MontaggioVacanze"`, `APP_VERSION="5.20.0"`, `MANIFEST_VERSION=5`, transizione 0.8 s,
 slide titolo/fine 4 s, mappa 4 s, crossfade musica 1.5 s, audio 44100 Hz. Imposta
 `OPENCV_LOG_LEVEL=ERROR` prima di importare cv2. Registra `pillow_heif` se presente.
 
@@ -84,7 +97,9 @@ slide titolo/fine 4 s, mappa 4 s, crossfade musica 1.5 s, audio 44100 Hz. Impost
   data/ora GPS in UTC, `GPSHPositioningError` come precisione orizzontale), Make/Model → campo `device`
   ("Apple" + "iPhone 13" → "Apple iPhone 13", senza ripetere la marca).
 - L'ora UTC del GPS va convertita nel fuso delle coordinate con `timezonefinder` + `zoneinfo`. Se l'orario EXIF manca
-  o differisce di più di 120 s dall'orario GPS convertito, **vince il GPS**. Ultimo ripiego: mtime del file.
+  o differisce di più di 120 s dall'orario GPS convertito, **vince il GPS**, tranne
+  quando EXIF meno `OffsetTimeOriginal` coincide con l'UTC del GPS entro 300 s: allora l'EXIF è l'ora locale reale e resta
+  (in mare il fuso delle coordinate è quello nautico, non l'ora della nave; v5.8.2). Ultimo ripiego: mtime del file.
 - Ogni media registra `timestamp_source`: `exif`, `gps`, `quicktime_creationdate`, `creation_time`, `file_mtime`,
   `twin`, `reanchored`. Sono considerate affidabili solo `exif`, `gps`, `quicktime_creationdate`.
 - Video: parsing dell'output di `ffmpeg -i` (durata, risoluzione, rotazione, SAR, audio presente, tag). Priorità a
@@ -247,6 +262,13 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
   (`--no-map` per disattivare). Le mappe sono elementi `kind="map"` del manifest.
 - Overlay su ogni media: luogo (con icona pin) + data in italiano. (v5.9.2) Luogo e data/ora hanno lo **stesso font**
   (regolare, non grassetto), corpo, colore e linea di base; il luogo si rimpicciolisce solo se non ci sta in larghezza.
+- (v5.5) **Mappe a scelta** (`map_manual=true`): inserite a mano dalla web app in qualunque punto, anche con partenza = arrivo
+  (mappa "siamo qui" con un solo segnaposto); rese anche con `--no-map`. `restore_manual_maps` le rimette prima dello stesso
+  media (o del primo successivo ancora presente, altrimenti in fondo) e toglie la mappa automatica nello stesso punto. I luoghi
+  aggiunti a mano stanno in `custom_places` del manifest (`[{name, lat, lon, country}]`).
+- **Dettaglio dei luoghi** (`--place-detail localita|quartiere|citta|paese`, `place_label`): "Villa Ada • Parioli, Roma, Italia" →
+  "Parioli, Roma, Italia" → "Roma, Italia" → "Italia". Vale solo nel render, il manifest non cambia. Restano invariate le
+  etichette scritte a mano, le mappe e "In navigazione…".
 - Slide finale con km percorsi, numero di tappe, foto e video.
 - Capitoli MP4 (FFMETADATA1) a ogni cambio di città + file `*_capitoli.txt` (`--no-chapters`).
 
@@ -263,7 +285,7 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
 - Un unico `VideoClip` MoviePy 2.x il cui `frame_function` compone i segmenti (slide, foto, video, mappe) con
   crossfade in NumPy; i frame RGB vanno a ffmpeg via pipe (yuv420p, `+faststart`, capitoli, audio WAV mixato codificato AAC 192k).
 - Encoder GPU reale verificato con un piccolo encode di prova: `h264_nvenc`, `h264_qsv`, `h264_amf` (Linux/Windows),
-  `h264_videotoolbox` (macOS), con fallback `libx264` (`--cpu`, `--preset`, CRF 20; 26 in anteprima).
+  `h264_videotoolbox` (macOS), con fallback `libx264` (`--cpu`, `--preset`, CRF 18; 26 in anteprima).
 - `--format 1080p|2k|4k|youtube` (manifest `output_format`): 1920×1080, 2560×1440, 3840×2160; `youtube` = 3840×2160 con le
   impostazioni di https://support.google.com/youtube/answer/1722171 (CRF 17, GOP chiuso fps/2, 2 B-frame, AAC 384k 48 kHz,
   niente edit list). Vince su `--resolution`; un `--resolution` esplicito da CLI vince sul formato salvato nel manifest.
@@ -285,6 +307,8 @@ Gli esclusi hanno `include=False` e `ai_note` con il motivo ("Esclusa: stessa sc
 --keep-duplicates          --no-straighten           --no-fix-anomalies     --offline
 --name-match strict|loose|off                         --infer-location-min 120   --infer-location-other-min 20
 --time-offset "DISPOSITIVO=+1h" (ripetibile)
+--date-from DATA  --date-to DATA  --exclude-day YYYY-MM-DD (ripetibile)
+--place-detail localita|quartiere|citta|paese
 --no-map  --map-min-items 3  --map-min-km 30          --vertical-bg dark|blur|black   --vertical-crop 0.12
 --video-sharpness no|leggera|normale|forte
 --no-chapters  --no-trim-silence  --no-beat-sync      --no-video-audio  --video-audio-volume 1.0  --duck-level 0.3
@@ -321,34 +345,37 @@ Flussi:
  "app": "MontaggioVacanze", "version": 5, "created": "2026-07-20T18:00:00",
  "media_dir": "/assoluto", "music_dir": "/assoluto", "output": "/assoluto/video.mp4",
  "title": "Sardegna 2026", "subtitle": "",
- "options": { "min_photo_dur": 3.0, "max_photo_dur": 5.0, "max_video_dur": 10.0, "highlights": true,
+ "options": { "recursive": true, "include_raw": false, "min_photo_dur": 3.0, "max_photo_dur": 5.0, "max_video_dur": 10.0, "highlights": true,
    "keep_duplicates": false, "straighten": true, "fix_anomalies": true, "offline": false, "name_match": "strict",
    "infer_location_min": 120.0, "infer_location_other_min": 20.0, "map": true, "map_min_items": 3, "map_min_km": 30.0,
-   "vertical_bg": "blur", "vertical_crop": 0.12, "trim_silence": true, "beat_sync": true, "chapters": true,
+   "vertical_bg": "blur", "place_detail": "localita", "video_sharpness": "normale", "vertical_crop": 0.12, "trim_silence": true, "beat_sync": true, "chapters": true,
    "fps": 30.0, "resolution": "1920x1080", "output_format": "", "preset": "medium", "cpu": false, "video_audio": true, "duck_level": 0.3 },
  "music": [ {"path": "...", "name": "...", "duration": 180.2, "trim_start": 0.4, "...": "..."} ],
  "stats": { "km": 0, "stops": 0, "photos": 0, "videos": 0 },
  "time_offsets": { "Canon EOS 200D": -7200 },
  "time_ranges": [ { "device": "Canon EOS 200D", "from": "2026-07-27", "to": "2026-07-27", "offset": 7200 } ],
+ "media_filter": { "enabled": true, "date_from": "2026-07-20" }, "custom_places": [],
+ "portable": { "media_dir": { "root": "FOTO", "rel": "2026/Sardegna" } },
  "entries": [ { ...TimelineEntry... } ]
 }
 ```
 
 `TimelineEntry` (dataclass, serializzata con `asdict`, `from_dict` che ignora chiavi sconosciute e normalizza/limita
 i valori: rotazione al multiplo di 90 più vicino, cursori nei loro intervalli):
-- identità: `id`, `kind` (`photo|video|map`), `path` (assoluto), `rel_path`, `prefix`, `is_v1`, `device`;
+- identità: `id`, `kind` (`photo|video|map`), `path` (assoluto), `rel_path`, `prefix`, `is_v1`, `device`, `file_size`, `file_mtime`
+  (firma del file all'analisi);
 - tempo: `timestamp` (ISO, ora locale del luogo, senza fuso, già corretto), `timestamp_source`, `timestamp_orig`
   (orario dei metadati), `timestamp_manual` (orario impostato a mano, o null);
 - luogo: `lat`, `lon`, `gps_accuracy_m`, `location_name`, `city_name`, `country`, `district`, `subdivision`,
   `location_source` (`gps|gemello|dedotto_tempo|""`);
-- selezione: `include`, `duration`, `note`, `ai_note`, `user_edits` (elenco dei campi modificati a mano);
+- selezione: `include`, `duration`, `note`, `ai_note`, `user_edits` (elenco dei campi modificati a mano), `filter_override`;
 - dimensioni: `width`, `height`, `is_vertical`;
 - AI: `quality_score`, `sharpness`, `exposure`, `face_count`, `smile_score`, `animal_prob`, `face_center` [x,y]
   normalizzato, `face_box` [x,y,w,h] normalizzato, `dhash`, `auto_tilt_deg`;
 - video: `video_duration`, `video_start`, `video_end`, `has_audio`;
 - editor: `rotate_deg`, `straighten_deg`, `adj_auto`, `adj_shadows`, `adj_exposure`, `adj_contrast`,
-  `adj_saturation`, `adj_temperature`, `adj_sharpness`, `adj_skin`;
-- mappe: `map_from`, `map_to` (`{name, lat, lon, country}`), `distance_km`.
+  `adj_saturation`, `adj_temperature`, `adj_sharpness`, `adj_skin`, `crop_rect`;
+- mappe: `map_from`, `map_to` (`{name, lat, lon, country}`), `distance_km`, `map_manual`.
 - `resolved_path(media_dir)`: se `path` non esiste prova `media_dir/rel_path` (cartelle spostate).
 
 Salvataggio atomico (file `.tmp` + `os.replace`) con backup `.bak` del file precedente.
@@ -367,7 +394,7 @@ progetti, `.bak` e file prodotti con lo stesso nome base dell'output senza mai s
 
 ## 6. Web app `manifest_editor_web.py` (Manifest Studio)
 
-`python manifest_editor_web.py [--host 127.0.0.1] [--port 8092] [--workdir CARTELLA] [--no-browser] [--verbose]`
+`python manifest_editor_web.py [--host 127.0.0.1] [--port 8090] [--workdir CARTELLA] [--no-remember] [--migra-progetti [DA]] [--no-browser] [--verbose]`
 
 - Solo standard library: `http.server.ThreadingHTTPServer` (thread demone, `allow_reuse_address`), più le librerie già
   usate dal motore, che importa come modulo (`import montaggio_vacanze as mv`) per usare le stesse funzioni.
@@ -396,6 +423,11 @@ API (JSON `{"ok": ..., "error": ...}`; errori 400/404/500 con messaggio in itali
 | GET | `/api/browse?kind=media|music|output&path=` | browser delle cartelle del server con scorciatoie (Home, Progetto, Scrivania, Scaricati, Video, Immagini, /mnt, /media, lettere di unità su Windows, /Volumes su macOS) e conteggio rapido media/mp3/mp4 con limite di tempo |
 | GET | `/api/check-output?path=` | dice se l'MP4 esiste già e propone il primo nome libero `_v2.mp4`, `_v3.mp4`... |
 | GET | `/api/mp3-duration?dir=` | numero di MP3, durata totale e per file |
+| GET/POST | `/api/media-roots` | radici media e cartella dei video finali di questo PC |
+| POST | `/api/mkdir`, `/api/migrate` | crea una cartella; sposta i progetti rimasti nella cartella del codice |
+| GET | `/api/camera?path=` | `{device}` letto dal file, per i progetti senza il campo `device` |
+| GET | `/api/faces?path=&...` | `{faces}`: visi adatti ad Ammorbidisci visi (`null` = rilevatore assente) |
+| GET | `/api/map-preview?fn=&fa=&fo=&tn=&ta=&to=&title=&w=` | JPEG dell'ultimo fotogramma della mappa: nome, lat, lon di partenza (`f*`) e arrivo (`t*`) |
 | GET | `/api/thumb?path=&size=&...` | miniatura JPEG (64-2400 px): per le foto applica i parametri dell'editor passati in query con la stessa funzione del render; per i video un fotogramma al tempo `t`; cache su disco |
 | GET/HEAD | `/api/video?path=` | streaming MP4/video con supporto **HTTP Range** (206) per il player HTML5 |
 
@@ -418,10 +450,14 @@ Interfaccia (tutto in italiano):
   **▶ Apri MP4**, conferma prima di sovrascrivere (`Sovrascrivi` / `Usa _v2.mp4` / `Annulla`).
 - Durata MP3 live e pulsante **⏱ Adatta foto MP3 (3-5s)** che distribuisce le durate delle foto per coprire la musica.
 - Salvataggio automatico (debounce) con indicatore di stato.
-- Griglia di card con barra `✓ NEL VIDEO` / `✕ ESCLUSA` cliccabile, filtri con contatori (tutte, incluse, escluse,
-  foto, video, mappe, con volti, senza GPS, dedotte ≈ ...), ricerca testuale, azioni sulle schede mostrate (includi/escludi
+- Griglia di card con barra `✓ NEL VIDEO` / `✕ ESCLUSA` cliccabile, filtri con contatori (Tutti, Nel video, Escluse,
+  Fuori filtro, Sorrisi, Animali, Modificate, Video, Mappe, Note, Orario corretto), ricerca testuale, azioni sulle schede mostrate (includi/escludi
   mostrati, con il numero), località e durata modificabili sul posto (ogni modifica aggiunge il campo a `user_edits`). Le card
   mostrano luogo (con `≈` se dedotto), data, dispositivo, note e motivo AI di esclusione.
+- (v5.5) **🗺＋** su ogni scheda inserisce una mappa dopo quell'elemento; partenza e arrivo proposti dai luoghi più vicini con GPS. Nel
+  lightbox il pannello **🗺 Mappa** ha i menu partenza/arrivo, il titolo, **➕ Un luogo che non è nelle foto** (nome + "lat, lon"),
+  l'anteprima vera (`/api/map-preview`) e l'eliminazione (le mappe automatiche invece si escludono).
+- Pannello del progetto: menu **📍 Luoghi** (`place_detail`, con esempio) e **🎞 Nitidezza video** (`video_sharpness`).
 - Lightbox con navigazione ← → Spazio (includi/escludi) Esc, player per i video, ed **editor foto stile Shotwell**:
   rotazioni ±90°, Auto, "Originale" tenendo premuto il pulsante, cursori Raddrizza/Esposizione/Contrasto/Saturazione/
   Temperatura/Ombre con doppio clic per azzerare, Ripristina; anteprima calcolata dal server.
@@ -491,7 +527,7 @@ Interfaccia (tutto in italiano):
 ## 7. Servizio systemd (`install_systemd_service.sh`)
 
 ```
-./install_systemd_service.sh [--user|--system] [--host 127.0.0.1] [--port 8092] [--workdir DIR] [--name manifest-studio]
+./install_systemd_service.sh [--user|--system] [--host 127.0.0.1] [--port 8090] [--workdir DIR] [--name manifest-studio]
 ./install_systemd_service.sh --uninstall [--user|--system] [--name ...]
 ./install_systemd_service.sh --print
 ```
@@ -507,15 +543,16 @@ Interfaccia (tutto in italiano):
 - `--print` mostra l'unità senza installarla; `--uninstall` fa `disable --now`, rimuove il file e `daemon-reload`.
 - Alla fine mostra lo stato e i comandi utili (status, journalctl, restart, rimozione) e l'URL (con IP di rete se
   `--host 0.0.0.0`).
-- **Non deve mai toccare il servizio del vecchio MontaVideo-Gemini (porta 8088)**: nome di default diverso
-  (`manifest-studio`) e porta 8092. Sulla macchina va installato con
-  `./install_systemd_service.sh --system --host 0.0.0.0` (oppure `--user`), da `/home/walter/scripts/VideoVacanzeClaude`.
+- Per la rete locale: `./install_systemd_service.sh --host 0.0.0.0` (servizio utente) oppure con `--system`.
 
-## 8. Test (`tests/test_smoke.py`, pytest, completamente offline, circa 10 s)
+## 8. Test (`tests/`, pytest, completamente offline, circa 35 s)
 
 All'inizio imposta `MONTAGGIO_CACHE_DIR` su una cartella temporanea prima di importare i moduli. Genera i media di
 prova al volo (immagini NumPy/Pillow con EXIF scritti da Pillow, video brevi con l'ffmpeg di imageio, MP3 sintetici).
-Almeno questi test (33 nell'originale):
+L'originale ha 206 test in 14 file: se `tests/` è già fornita, devono passare tutti senza modificarla (esegui la cartella
+intera: alcuni file riusano fixture di altri). Se manca, scrivi almeno questi, più un file per ciascuna funzione delle
+sezioni 4-6 (filtro media, mappe a scelta, percorsi portabili, lingue, formati, aggiorna lista, nuova timeline, periodi
+d'orario, ammorbidisci visi, nitidezza, colori video, raddrizzamento):
 1. sintassi e import dei due moduli; gli script `--help` funzionano e sono eseguibili;
 2. rilevatore volti senza `CascadeClassifier` (monkeypatch) e rilevatore animali offline senza crash;
 3. trasformazione delle coordinate del volto con rotazioni 90/180/270 e andata/ritorno;
@@ -548,18 +585,216 @@ Almeno questi test (33 nell'originale):
 1. `bash setup_venv.sh` termina con "Dipendenze verificate." su Linux pulito con Python ≥ 3.10.
 2. `.venv/bin/python -m pytest -q tests/` passa al 100% senza rete.
 3. `python montaggio_vacanze.py --help` e `python manifest_editor_web.py --help` funzionano; `--version` stampa
-   `MontaggioVacanze 5.7.0`.
+   `MontaggioVacanze 5.20.0`.
 4. Il flusso completo (analisi → revisione nella web app → anteprima 360p/720p → render finale) produce un MP4 H.264
    con audio AAC, capitoli e `*_capitoli.txt`, sia con encoder GPU sia con `--cpu`.
 5. Con `--offline` o senza rete tutto funziona (etichette a coordinate se manca il DB, nessuna eccezione).
 6. Foto con lo stesso nome provenienti da telefoni diversi non vengono abbinate né escluse a vicenda; i luoghi dedotti
    sono marcati `≈` e mai inventati quando si è in viaggio tra due posti lontani.
 7. Le etichette dei luoghi sono in italiano, con quartiere e POI solo quando affidabili.
-8. La web app risponde su `http://127.0.0.1:8092/` (o `0.0.0.0:8092` come servizio), salva con backup `.bak`,
+8. La web app risponde su `http://127.0.0.1:8090/` (o `0.0.0.0:8090` come servizio), salva con backup `.bak`,
    conserva le modifiche manuali alla ri-analisi, e l'anteprima dell'editor coincide con il render.
 9. `./install_systemd_service.sh --print` mostra un'unità corretta; installato, il servizio `manifest-studio` parte al
-   boot, si riavvia da solo e **convive con il vecchio servizio MontaVideo-Gemini sulla 8088** senza toccarlo.
+   boot e si riavvia da solo.
 10. Codice leggibile, con docstring in italiano, nessun segreto o percorso personale hardcoded (a parte i default
     documentati), log chiari e messaggi d'errore utili.
 11. `README.md` in italiano con: tabella dei file, avvio rapido, servizio systemd, spiegazione di ogni fase del motore,
     descrizione della web app, cache e funzionamento offline.
+
+## 10. Appendice: nomi usati dai test (interfaccia pubblica)
+
+Firme esatte della 5.20.0. I test importano `montaggio_vacanze as mv` e `manifest_editor_web as web` e chiamano questi nomi;
+il resto della struttura interna è libero. Alcuni test sostituiscono anche moduli importati nel motore, quindi a livello di modulo
+servono `import time`, `import datetime as _dt`, `from PIL import ImageDraw` ed `exifread` (o `None` se non installato).
+
+### `montaggio_vacanze.py`
+
+```python
+APP_NAME = 'MontaggioVacanze'
+APP_VERSION = '5.20.0'
+MANIFEST_VERSION = 5
+CACHE_ROOT = Path(os.environ.get('MONTAGGIO_CACHE_DIR', Path.home() / '.cache' / 'montaggio_vacanze_claude'))
+is_accommodation_name(name: Optional[str]) -> bool
+get_ffmpeg_exe() -> str
+run_ffmpeg(args: Sequence[str], timeout: Optional[float]=None, input_bytes: Optional[bytes]=None) -> subprocess.CompletedProcess
+file_prefix(path: Path | str) -> str
+device_label(make: Any, model: Any) -> str
+name_twin_match(a: Any, b: Any, mode: str='strict', tol_s: float=300.0) -> Tuple[bool, str]
+dt_to_iso(d: Optional[_dt.datetime]) -> Optional[str]
+iso_to_dt(s: Optional[str]) -> Optional[_dt.datetime]
+UNKNOWN_DEVICE = 'Dispositivo sconosciuto'
+time_device_key(e: Any) -> str
+parse_time_offset(v: Any) -> float
+normalize_time_ranges(ranges: Any) -> List[Dict[str, Any]]
+apply_time_corrections(entries: Sequence[Any], offsets: Optional[Mapping[str, Any]]=None, ranges: Any=None) -> int
+settle_aligned_times(entries: Sequence[Any], offsets: Mapping[str, Any], ranges: Any) -> None
+APP_DIR = Path(__file__).resolve().parent
+save_settings(d: Dict[str, Any]) -> None
+default_data_dir() -> Path
+default_projects_dir() -> Path
+load_output_dir() -> Optional[Path]
+is_inside_code_dir(p: Any, code_dir: Optional[Path]=None) -> bool
+load_media_roots() -> Dict[str, str]
+make_manifest_portable(data: Dict[str, Any], roots: Optional[Mapping[str, str]]=None) -> Dict[str, Any]
+localize_manifest_dict(data: Dict[str, Any], roots: Optional[Mapping[str, str]]=None) -> Dict[str, Any]
+migrate_projects(src: Path, dst: Path, move_outputs: bool=True) -> Dict[str, Any]
+sort_timeline(entries: List[Any]) -> List[Any]
+ROOT_FOLDER = '(cartella principale)'
+media_filter_active(flt: Optional[Mapping[str, Any]]) -> bool
+media_filter_reason(e: Any, flt: Optional[Mapping[str, Any]]) -> str
+apply_media_filter(entries: Sequence[Any], flt: Optional[Mapping[str, Any]]) -> List[Any]
+restore_media_filter(hit: Sequence[Any]) -> None
+drop_orphan_auto_maps(entries: Sequence[Any]) -> int
+normalize_crop_rect(v: Any) -> Optional[List[float]]
+class TimelineEntry
+    @property dt(self) -> Optional[_dt.datetime]
+    set_dt(self, d: Optional[_dt.datetime]) -> None
+    align_dt(self, d: _dt.datetime, source: str) -> None
+    @property has_gps(self) -> bool
+    add_note(self, text: str) -> None
+    to_dict(self) -> Dict[str, Any]
+    @classmethod from_dict(cls, d: Mapping[str, Any]) -> 'TimelineEntry'
+    resolved_path(self, media_dir: Optional[str]=None) -> Path
+load_image_rgb(path: Path | str, max_side: Optional[int]=None) -> np.ndarray
+transform_face_coords_for_rot(face_center: Optional[Sequence[float]], face_box: Optional[Sequence[float]], rot_deg: int) -> Tuple[Optional[List[float]], Optional[List[float]]]
+rotate_and_crop_safe(img: np.ndarray, angle_deg: float, face_center=None, face_box=None, return_coords: bool=False)
+TILT_ALGO_VERSION = 2
+estimate_horizon_tilt_deg(img: np.ndarray, min_deg: float=0.7, max_deg: float=7.5) -> float
+soften_faces(img: np.ndarray, amount: float, skin: Optional[np.ndarray]=None) -> np.ndarray
+sharpen_image(img: np.ndarray, amount: float, protect: Optional[np.ndarray]=None) -> np.ndarray
+apply_photo_edits_and_enhance(img: np.ndarray, edits: Any=None, face_center=None, face_box=None, is_v1: Optional[bool]=None, straighten: bool=True, crop: bool=True)
+timezone_at(lat: float, lon: float) -> Optional[str]
+extract_photo_metadata(path: Path) -> Dict[str, Any]
+parse_utc_offset(v: Any) -> Optional[_dt.timedelta]
+resolve_photo_timestamp(meta: Mapping[str, Any], path: Path) -> Tuple[_dt.datetime, str]
+validate_and_fix_spatiotemporal_coherency(entries: List[TimelineEntry], fix: bool=True, twin_tol_s: float=300.0, jump_km: float=30.0, pingpong_h: float=8.0, max_kmh: float=900.0, name_match: str='strict') -> List[TimelineEntry]
+class ScanCache
+    __init__(self, path: Path=SCAN_CACHE_FILE)
+    get(self, p: Path, params: str) -> Optional[Dict[str, Any]]
+    put(self, p: Path, params: str, data: Mapping[str, Any]) -> None
+    latest(self, path: str) -> Optional[Tuple[float, int, Dict[str, Any]]]
+    copy_path(self, old: str, new: Path) -> None
+    close(self) -> None
+scan_media_dir(media_dir: Path, recursive: bool=True, include_raw: bool=False) -> Tuple[List[Path], List[Path]]
+translate_marine_name(name: str, name_it: Optional[str]=None) -> str
+point_in_polygon(lon: float, lat: float, ring: np.ndarray) -> bool
+class LocalItalianGeoDB
+    __init__(self, cache_dir: Path=CACHE_ROOT, offline: bool=False, auto_download: bool=True)
+    country_it(self, cc: str) -> str
+    ensure_loaded(self) -> bool
+    nearest_city(self, lat: float, lon: float) -> Optional[Dict[str, Any]]
+    nearest_district(self, lat: float, lon: float, max_km: float=1.2) -> Optional[str]
+    cities_in_bbox(self, lat0: float, lon0: float, lat1: float, lon1: float, limit: int=10) -> List[Dict[str, Any]]
+    osm_reverse(self, lat: float, lon: float) -> Optional[Dict[str, Any]]
+    wikidata_label_it(self, qid: str) -> str
+    wikidata_qid_for_geonames(self, gid: Any) -> str
+    italian_city_name(self, name: str, cc: str, lat: float, lon: float, gn_city: Optional[Mapping[str, Any]]=None) -> str
+    osm_poi(self, lat: float, lon: float) -> Optional[str]
+    geonames_poi(self, lat: float, lon: float, cc: str, max_km: float=0.6) -> Optional[str]
+    geonames_poi_info(self, lat: float, lon: float, cc: str, max_km: float=0.6) -> Optional[Tuple[str, Any]]
+    marine_name(self, lat: float, lon: float) -> Optional[str]
+    lookup(self, lat: float, lon: float, accuracy_m: Optional[float]=None) -> Dict[str, str]
+_is_latin(s: Optional[str]) -> bool
+_fold_name(s: Optional[str]) -> str
+_same_name(a: Optional[str], b: Optional[str]) -> bool
+parse_nominatim_reverse(data: Mapping[str, Any], lat: Optional[float]=None, lon: Optional[float]=None) -> Dict[str, Any]
+class YuNetSmileFaceDetector
+    __init__(self, models_dir: Path=MODELS_DIR, offline: bool=False)
+    @property available(self) -> bool
+    @staticmethod smile_from_landmarks(face: np.ndarray, img: np.ndarray) -> float
+    detect(self, img: np.ndarray, max_side: int=640, min_area: Optional[float]=None) -> List[Dict[str, Any]]
+class AnimalDetectorONNX
+    __init__(self, models_dir: Path=MODELS_DIR, offline: bool=False)
+    @property available(self) -> bool
+    animal_prob(self, img: np.ndarray) -> float
+@dataclass(frozen=True) class VideoColor
+    matrix: str = ''
+    lut: str = ''
+parse_video_color(stream_line: str) -> VideoColor
+video_color(path: Path | str) -> VideoColor
+convert_to_bt709(rgb: np.ndarray, kind: str) -> np.ndarray
+VIDEO_SHARPNESS = {'no': 0.0, 'leggera': 0.5, 'normale': 1.0, 'forte': 1.6}
+video_sharpen_amount(level: str, zoom: float) -> float
+probe_video_upright_frame(path: Path | str, t: float=0.5) -> Optional[np.ndarray]
+class DirectFFmpegSegmentReader
+    __init__(self, path: Path | str, start: float, duration: float, fps: float, src_size: Tuple[int, int], crop: Optional[Tuple[int, int, int, int]]=None, out_size: Optional[Tuple[int, int]]=None, rotate: int=0, sharpness: str='no')
+    get_frame(self, t_local: float) -> np.ndarray
+    close(self) -> None
+class VideoReaderPool
+    __init__(self, slots: int=2)
+    get(self, key: Any, factory: Callable[[], DirectFFmpegSegmentReader]) -> DirectFFmpegSegmentReader
+    close_all(self) -> None
+extract_audio_array(path: Path | str, start: float=0.0, duration: Optional[float]=None, sr: int=AUDIO_SR) -> Optional[np.ndarray]
+deduplicate_entries(entries: List[TimelineEntry], name_match: str='strict') -> None
+infer_location_from_time(e: TimelineEntry, timed: Sequence[TimelineEntry], same_min: float=120.0, other_min: float=20.0) -> Optional[Tuple[TimelineEntry, str]]
+geolocate_entries(entries: List[TimelineEntry], geo: LocalItalianGeoDB, infer_same_min: float=120.0, infer_other_min: float=20.0, targets: Optional[Sequence[TimelineEntry]]=None) -> None
+restore_manual_maps(entries: List[TimelineEntry], old_path: Path) -> int
+period_subtitle(dates: Sequence[_dt.datetime]) -> str
+apply_duration_budget(entries: List[TimelineEntry], music_total: float, min_photo: float, max_photo: float, respect_user: bool=True) -> Dict[str, Any]
+options_from_args(args: argparse.Namespace) -> Dict[str, Any]
+apply_options_to_args(args: argparse.Namespace, opts: Mapping[str, Any], parser: argparse.ArgumentParser) -> None
+load_manifest(path: Path) -> Dict[str, Any]
+probe_audio_duration(path: Path) -> float
+detect_audio_trim_bounds(samples: np.ndarray, sr: int=AUDIO_SR, window_s: float=0.05, scan_s: float=30.0, threshold_db: float=-45.0, rel_db: float=-38.0, pad_s: float=0.05) -> Tuple[float, float]
+load_music_tracks(files: Sequence[Path], trim: bool=True) -> List[Dict[str, Any]]
+detect_bass_beats(mono: np.ndarray, sr: int=AUDIO_SR, hop_s: float=0.0116, win_s: float=2.0, k: float=2.2, min_gap_s: float=0.25) -> np.ndarray
+write_wav(path: Path, samples: np.ndarray, sr: int=AUDIO_SR) -> None
+px_scale(H: int) -> float
+cache_slots(n: int, W: int, H: int) -> int
+class OverlayCache
+    __init__(self, W: int, H: int)
+    get(self, location: str, when: str) -> Tuple[np.ndarray, np.ndarray]
+    apply(self, frame: np.ndarray, location: str, when: str) -> np.ndarray
+class PhotoSegment(Segment)
+    __init__(self, entry: TimelineEntry, W: int, H: int, index: int, opts: Mapping[str, Any], overlay: OverlayCache, media_dir: Optional[str])
+    prepare(self) -> None
+    frame(self, t: float) -> np.ndarray
+    release(self) -> None
+class VideoSegment(Segment)
+    __init__(self, entry: TimelineEntry, W: int, H: int, fps: float, opts: Mapping[str, Any], overlay: OverlayCache, pool: VideoReaderPool, media_dir: Optional[str])
+    frame(self, t: float) -> np.ndarray
+class MapSegment(Segment)
+    __init__(self, entry: TimelineEntry, W: int, H: int, geo: Optional[LocalItalianGeoDB], offline: bool)
+    frame(self, t: float) -> np.ndarray
+    release(self) -> None
+@dataclass(frozen=True) class OutputFormat
+    width: int
+    height: int
+    youtube: bool = False
+OUTPUT_FORMATS: Dict[str, OutputFormat] = {'1080p': OutputFormat(1920, 1080), '2k': OutputFormat(2560, 1440), '4k': OutputFormat(3840, 2160), 'youtube': OutputFormat(3840, 2160, youtube=True)}
+output_size(args: argparse.Namespace) -> Tuple[int, int, bool]
+encode_mp4(clip, out_path: Path, W: int, H: int, fps: float, total: float, audio_wav: Optional[Path], meta_path: Optional[Path], codec: str, preset: str, preview: bool, youtube: bool=False) -> None
+versioned_path(path: Path, n: Optional[int]=None) -> Path
+place_label(e: TimelineEntry, detail: str='localita') -> str
+build_segments(entries: Sequence[TimelineEntry], args: argparse.Namespace, W: int, H: int, fps: float, title: str, subtitle: str, geo: Optional[LocalItalianGeoDB], media_dir: Optional[str]) -> Tuple[List[Segment], VideoReaderPool]
+build_parser() -> argparse.ArgumentParser
+main(argv: Optional[Sequence[str]]=None) -> int
+```
+
+### `manifest_editor_web.py`
+
+```python
+SCRIPT_DIR = Path(__file__).resolve().parent
+LANG_DIR = SCRIPT_DIR / 'lingue'
+quick_counts(path: Path, max_entries: int=6000, max_depth: int=4, budget_s: float=0.6) -> Dict[str, int]
+pick_language(accept: Optional[str], available: Optional[List[str]]=None) -> str
+load_catalog(lang: str) -> Dict[str, Dict[str, str]]
+class JobManager
+    __init__(self, workdir: Path)
+    reset(self) -> None
+    snapshot(self, since: int=0) -> Dict[str, Any]
+    rewriting(self, name: str) -> bool
+    start(self, mode: str, name: str, cmd: List[str], output: str='') -> None
+    cancel(self) -> bool
+cli_flags_from_options(opts: Dict[str, Any]) -> List[str]
+count_in_video(ents: List[Dict[str, Any]], flt: Optional[Dict[str, Any]]) -> int
+class ThumbService
+    __init__(self)
+    base_image(self, path: Path, size: int) -> np.ndarray
+    @staticmethod encode_jpeg(img: np.ndarray, quality: int=85) -> bytes
+    photo(self, path: Path, size: int, edits: Optional[Dict[str, Any]]) -> bytes
+    video(self, path: Path, size: int, t: float=0.5, rotate: int=0) -> bytes
+parse_edits(q: Dict[str, List[str]]) -> Optional[Dict[str, Any]]
+make_server(host: str='127.0.0.1', port: int=DEFAULT_PORT, workdir: Optional[Path]=None, quiet: bool=True, remember: bool=False) -> StudioServer
+INDEX_HTML = ...
+```
